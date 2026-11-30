@@ -13,8 +13,7 @@ const c = crud({
   scope: false,
   hooks: {
     beforeCreate(req, data) {
-      delete data.status; delete data.stats; delete data.launchedAt;
-      if (!data.steps?.length) throw new HttpError(400, 'At least one step is required');
+      delete data.status; delete data.stats; delete data.launchedAt; // steps are checked by the 'campaign' spec
       if (data.audience?.filter) data.audience.filter = campaigns.safeFilter(data.audience.filter);
     },
     beforeUpdate(req, doc, data) {

@@ -3,11 +3,12 @@ const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
 const { z } = require('zod');
 const M = require('../models');
-const { crud, clean, escapeRe } = require('../utils/crud');
+const { crud, escapeRe } = require('../utils/crud');
 const errorlog = require('../services/errorlog');
 const { authorize } = require('../middleware/auth');
 const { validate, audit } = require('../middleware/common');
-const { HttpError, pick } = require('../utils/helpers');
+const { HttpError, pick, assertValid } = require('../utils/helpers');
+const Rules = require('../../public/rules');
 const tenants = require('../services/tenants');
 const webhookSvc = require('../services/webhooks');
 const automation = require('../services/automation');
@@ -17,6 +18,7 @@ const users = express.Router();
 users.use(audit('users'));
 
 const ADMIN_ROLES = ['super_admin', 'admin'];
+const fieldError = (path, message) => new HttpError(400, message, { fields: [{ path, message }] });
 
 // Seat limit set by the platform owner (company.maxUsers); only active users count.
 async function assertSeatFree(req) {
@@ -41,6 +43,7 @@ users.post('/', authorize('users', 'c'), validate(z.object({
   name: z.string().min(2), email: z.string().email(), password: z.string().min(8).max(128),
   role: z.enum(M.ROLES).default('sales'), branch: z.string().optional(),
 })), async (req, res) => {
+  assertValid(req.body, 'user');
   assertCanGrant(req.user, req.body.role);
   if (await M.User.exists({ email: req.body.email.toLowerCase() })) throw new HttpError(409, 'Email already registered');
   await assertSeatFree(req);
@@ -54,6 +57,7 @@ users.patch('/:id', authorize('users', 'u'), validate(z.object({
 }).strict()), async (req, res) => {
   const u = await M.User.findOne({ _id: req.params.id, company: req.companyId });
   if (!u) throw new HttpError(404, 'User not found');
+  assertValid(req.body, 'user', { partial: true, current: u.toObject() });
   if (ADMIN_ROLES.includes(u.role) && req.user.role !== 'super_admin' && String(u._id) !== String(req.user._id)) throw new HttpError(403, 'Cannot modify an admin');
   if (req.body.role) assertCanGrant(req.user, req.body.role);
   if (String(u._id) === String(req.user._id) && (req.body.role || req.body.active === false)) throw new HttpError(400, 'You cannot change your own role or deactivate yourself');
@@ -77,9 +81,27 @@ company.get('/', authorize('company', 'r'), async (req, res) => {
     licence: { modules: co.modules, validUntil: co.validUntil, maxUsers: co.maxUsers, maxDevices: co.maxDevices, domains: co.domains.filter((d) => d.verified).map((d) => d.host) },
   });
 });
+// Only the name, branches and the ad approval limit are edited here; other settings (HR, ...) have their own pages.
 company.patch('/', authorize('company', 'u'), async (req, res) => {
   const co = await M.Company.findById(req.companyId);
-  co.set(clean({ name: req.body.name, branches: req.body.branches, settings: req.body.settings }));
+  const b = req.body || {};
+  const d = pick(b, ['name']);
+  if (b.settings !== undefined) {
+    if (!b.settings || typeof b.settings !== 'object' || Array.isArray(b.settings)) throw fieldError('settings', 'Settings must be a set of named values');
+    if (b.settings.adApprovalLimit !== undefined) d.settings = { adApprovalLimit: b.settings.adApprovalLimit };
+  }
+  assertValid(d, 'company', { partial: true, current: co.toObject() });
+  if (b.branches !== undefined) {
+    if (!Array.isArray(b.branches) || b.branches.length > 50) throw fieldError('branches', 'Branches must be a list of at most 50');
+    co.branches = b.branches.map((x, i) => {
+      const br = typeof x === 'string' ? { name: x } : pick(x || {}, ['name', 'address']);
+      const errs = Rules.validate(br, 'branch');
+      if (errs.length) throw fieldError('branches', `Branch ${i + 1}: ${errs[0].message}`);
+      return br;
+    });
+  }
+  if (d.name !== undefined) co.name = d.name;
+  if (d.settings) { co.settings = { ...(co.settings || {}), adApprovalLimit: d.settings.adApprovalLimit === '' || d.settings.adApprovalLimit == null ? undefined : Number(d.settings.adApprovalLimit) }; co.markModified('settings'); }
   await co.save();
   tenants.invalidate(co);
   res.json(co);
@@ -105,7 +127,6 @@ const pipelines = crud({
 }).finish();
 
 // Outbound webhooks (Admin > Webhooks). Delivery, signing and retries: services/webhooks.js.
-const fieldError = (path, message) => new HttpError(400, message, { fields: [{ path, message }] });
 function webhookData(body, isNew) {
   const d = pick(body, ['name', 'url', 'events', 'active', 'secret']);
   if (d.url !== undefined) {

@@ -1,7 +1,7 @@
 const { Deal, Pipeline, Lead, Customer } = require('../models');
 const { crud } = require('../utils/crud');
 const { authorize } = require('../middleware/auth');
-const { HttpError } = require('../utils/helpers');
+const { HttpError, assertValid, pick } = require('../utils/helpers');
 const { logActivity, emit } = require('../services/events');
 const { ownerDefault } = require('./shared');
 
@@ -52,6 +52,7 @@ const c = crud({
 });
 
 async function close(req, res, status) {
+  const { reason } = assertValid(pick(req.body || {}, ['reason']), 'reason');
   const deal = await c.find(req);
   if (deal.status !== 'open') throw new HttpError(409, `Deal already ${deal.status}`);
   deal.status = status;
@@ -61,8 +62,8 @@ async function close(req, res, status) {
   if (status === 'won') {
     if (deal.customer) await Customer.updateOne({ _id: deal.customer }, { $push: { purchases: { item: deal.title, amount: deal.value } }, lastActivityAt: new Date() });
     if (deal.lead) await Lead.updateOne({ _id: deal.lead }, { status: 'won' });
-  } else if (deal.lead) await Lead.updateOne({ _id: deal.lead }, { status: 'lost', lostReason: req.body.reason });
-  await logActivity(req.companyId, ref(deal), `deal.${status}`, req.body.reason || `Deal ${status}`, null, req.user._id);
+  } else if (deal.lead) await Lead.updateOne({ _id: deal.lead }, { status: 'lost', lostReason: reason });
+  await logActivity(req.companyId, ref(deal), `deal.${status}`, reason || `Deal ${status}`, null, req.user._id);
   res.json(deal);
 }
 
@@ -70,10 +71,10 @@ c.router.post('/:id/win', authorize('deals', 'u'), (req, res) => close(req, res,
 c.router.post('/:id/lose', authorize('deals', 'u'), (req, res) => close(req, res, 'lost'));
 
 c.router.post('/:id/payments', authorize('deals', 'u'), async (req, res) => {
+  const p = assertValid(pick(req.body || {}, ['amount', 'method']), 'payment');
+  const amount = Number(p.amount);
   const deal = await c.find(req);
-  const amount = +req.body.amount;
-  if (!(amount > 0)) throw new HttpError(400, 'amount must be a positive number');
-  deal.payments.push({ amount, method: req.body.method });
+  deal.payments.push({ amount, method: p.method || undefined });
   await deal.save();
   await logActivity(req.companyId, ref(deal), 'payment.received', `Payment of ${amount} received`, null, req.user._id);
   emit(req.companyId, 'payment.received', ref(deal), { amount });

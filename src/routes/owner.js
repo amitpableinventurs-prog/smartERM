@@ -12,7 +12,7 @@ const { z } = require('zod');
 const config = require('../config');
 const M = require('../models');
 const { validate } = require('../middleware/common');
-const { HttpError } = require('../utils/helpers');
+const { HttpError, assertValid } = require('../utils/helpers');
 const { MODULES, MODULE_KEYS, accessProblem } = require('../modules');
 const tenants = require('../services/tenants');
 const { issue } = require('./auth');
@@ -123,6 +123,7 @@ router.patch('/companies/:id', validate(z.object({
   name: z.string().min(2).optional(), status: z.enum(['active', 'suspended']).optional(), suspendReason: z.string().max(200).optional(), ...licence,
 }).strict()), async (req, res) => {
   const co = await findCompany(req.params.id);
+  assertValid(req.body, 'company', { partial: true, current: co.toObject() });
   const suspending = req.body.status === 'suspended' && co.status !== 'suspended';
   co.set(req.body);
   await co.save();

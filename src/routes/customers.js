@@ -3,7 +3,7 @@ const { crud } = require('../utils/crud');
 const { authorize } = require('../middleware/auth');
 const { logActivity } = require('../services/events');
 const ai = require('../services/ai');
-const { assertValid } = require('../utils/helpers');
+const { assertValid, pick } = require('../utils/helpers');
 const { timeline, ownerDefault, need } = require('./shared');
 
 const c = crud({
@@ -38,7 +38,7 @@ c.router.post('/:id/purchases', authorize('customers', 'u'), async (req, res) =>
 
 c.router.post('/:id/documents', authorize('customers', 'u'), async (req, res) => {
   const cust = await c.find(req);
-  cust.documents.push({ name: need(req.body.name, 'name is required'), url: need(req.body.url, 'url is required') });
+  cust.documents.push(assertValid(pick(req.body || {}, ['name', 'url']), 'link'));
   await cust.save();
   res.status(201).json(cust.documents.at(-1));
 });

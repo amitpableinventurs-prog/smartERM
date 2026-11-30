@@ -2,8 +2,9 @@
 /* Input validation shared by the panels (window.Rules, checked before saving) and the API (require('../../public/rules'),
    checked again on every create/update), so both reject the same values with the same messages.
 
-   A spec maps a field path to a rule: { t: type, req, label, min, max, int, opts, re, msg, past, future, item, minItems, maxItems }.
-   Types: personName | title (must contain letters) | text | email | phone | url | number | date | enum | tags | id | pattern.
+   A spec maps a field path to a rule: { t: type, req, label, min, max, int, positive, opts, re, msg, past, future, item, minItems, maxItems, minLen, maxLen, trim }.
+   Types: personName | title (must contain letters) | text | email | phone | url | number | date | enum | tags | id | pattern | json (a small object).
+   String values are trimmed in place before they are checked, except for rules with trim: false (passwords).
    A spec's $cross(get) returns [[path, message], ...] for checks that involve several fields. */
 (function (root, factory) {
   const R = factory();
@@ -65,12 +66,13 @@
         let u;
         try { u = new URL(String(v)); } catch { u = null; }
         if (!u || !/^https?:$/.test(u.protocol) || !u.hostname.includes('.')) return `${label} must be a full web address starting with http:// or https://`;
-        return null;
+        return len(String(v));
       }
       case 'number': {
         const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN;
         if (!Number.isFinite(n)) return `${label} must be a number`;
         if (r.int && !Number.isInteger(n)) return `${label} must be a whole number`;
+        if (r.positive && n <= 0) return `${label} must be more than 0`;
         if (r.min != null && n < r.min) return `${label} must be ${r.min === 0 ? '0 or more' : `at least ${r.min}`}`;
         if (r.max != null && n > r.max) return `${label} must be at most ${r.max}`;
         return null;
@@ -88,6 +90,13 @@
         return typeof v === 'string' && OID.test(v) ? null : `Choose a valid ${label.toLowerCase()}`;
       case 'pattern':
         return typeof v === 'string' && r.re.test(v) ? null : r.msg || `${label} is not valid`;
+      case 'json': {
+        if (typeof v !== 'object' || Array.isArray(v)) return `${label} must be a set of named values`;
+        if (Object.keys(v).length > (r.maxItems || 50)) return `${label}: at most ${r.maxItems || 50} fields`;
+        let size;
+        try { size = JSON.stringify(v).length; } catch { return `${label} is not valid`; }
+        return size > (r.maxLen || 10000) ? `${label} is too large (max ${r.maxLen || 10000} characters in all)` : null;
+      }
       case 'tags': {
         const list = Array.isArray(v) ? v : typeof v === 'string' ? v.split(',') : null;
         if (!list) return `${label} must be a list`;
@@ -120,7 +129,7 @@
       const r = typeof raw === 'string' ? { t: raw } : raw;
       const label = r.label || human(path);
       let v = get(data, path);
-      if (typeof v === 'string') { const t = v.trim(); if (t !== v) { set(data, path, t); v = t; } }
+      if (typeof v === 'string' && r.trim !== false) { const t = v.trim(); if (t !== v) { set(data, path, t); v = t; } }
       if (empty(v)) {
         const present = path.split('.').length === 1 ? Object.prototype.hasOwnProperty.call(data, path) : v !== undefined;
         if (r.req && (!opts.partial || present)) errs.push({ path, message: `${label} is required` });
@@ -144,18 +153,59 @@
   const name = { t: 'personName', req: true, label: 'Name', maxLen: 100 };
   const title = (label, maxLen = 120, req = true) => ({ t: 'title', req, label, maxLen });
   const money = (label, max = 1e12) => ({ t: 'number', min: 0, max, label });
+  const email = (req = false) => ({ t: 'email', req, label: 'Email' });
+  const password = { t: 'text', req: true, minLen: 8, maxLen: 128, trim: false, label: 'Password' };
+  const CHANNELS = ['email', 'whatsapp', 'sms'];
+  const utm = (label) => ({ t: 'pattern', re: /^[\w.+-]{1,100}$/, msg: `${label} can only contain letters, digits and _ . + - (max 100 characters)`, label });
 
   const SPECS = {
     lead: {
       name, email: { t: 'email', label: 'Email' }, phone: { t: 'phone', label: 'Phone' },
       organization: title('Organization', 120, false), budget: money('Budget'), branch: title('Branch', 60, false),
       score: { t: 'number', min: 0, max: 100, int: true, label: 'Score' }, tags: { t: 'tags', label: 'Tags' }, source: { t: 'text', label: 'Source', maxLen: 40 },
+      lostReason: { t: 'text', label: 'Lost reason', maxLen: 500 }, customFields: { t: 'json', label: 'Custom fields' },
     },
     customer: {
       name, email: { t: 'email', label: 'Email' }, phone: { t: 'phone', label: 'Phone' },
       organization: title('Organization', 120, false), address: title('Address', 300, false),
       birthday: { t: 'date', future: false, label: 'Birthday' }, anniversary: { t: 'date', future: false, label: 'Anniversary' },
-      tags: { t: 'tags', label: 'Tags' },
+      tags: { t: 'tags', label: 'Tags' }, customFields: { t: 'json', label: 'Custom fields' },
+    },
+    // Sign-up (register and the owner console's New client), team members, Company Settings.
+    signup: { companyName: title('Company name', 100), name, email: email(true), password },
+    login: { email: { t: 'text', req: true, label: 'Email', maxLen: 254 }, password: { t: 'text', req: true, trim: false, maxLen: 128, label: 'Password' } },
+    user: { name, email: email(true), password, branch: title('Branch', 60, false) },
+    company: { name: title('Company name', 100), 'settings.adApprovalLimit': money('Ad approval limit', 1e9) },
+    branch: { name: title('Branch name', 60), address: { t: 'text', label: 'Branch address', maxLen: 300 } },
+    // Lead notes, lead attachments / customer documents, deal payments, and reasons (lost deal, rejected ad).
+    note: { text: { t: 'text', req: true, label: 'Note', maxLen: 5000 } },
+    link: { name: { t: 'text', req: true, label: 'Name', maxLen: 120 }, url: { t: 'url', req: true, label: 'URL', maxLen: 2000 } },
+    payment: { amount: { t: 'number', req: true, positive: true, max: 1e12, label: 'Amount' }, method: { t: 'text', label: 'Payment method', maxLen: 40 } },
+    reason: { reason: { t: 'text', label: 'Reason', maxLen: 500 } },
+    // A logged call or note (Communications > New call / note).
+    commLog: {
+      channel: { t: 'enum', req: true, opts: ['call', 'note', ...CHANNELS], label: 'Channel' }, subject: { t: 'text', label: 'Subject', maxLen: 200 },
+      body: { t: 'text', label: 'Notes / transcript', maxLen: 10000 }, durationSec: { t: 'number', int: true, min: 0, max: 86400, label: 'Duration (sec)' },
+      'relatedTo.kind': { t: 'enum', opts: ['Lead', 'Customer'], label: 'Related to' }, 'relatedTo.id': { t: 'id', label: 'Lead/customer ID' },
+      $cross: (pick) => [
+        ...(pick('channel') === 'note' && empty(pick('body')) ? [['body', 'Write the note']] : []),
+        ...(!empty(pick('relatedTo.id')) && empty(pick('relatedTo.kind')) ? [['relatedTo.kind', 'Choose Lead or Customer for this ID']] : []),
+      ],
+    },
+    // A one-off email/WhatsApp/SMS to a lead or customer.
+    message: {
+      channel: { t: 'enum', req: true, opts: CHANNELS, label: 'Channel' }, templateId: { t: 'id', label: 'Template' },
+      subject: { t: 'text', label: 'Subject', maxLen: 200 }, body: { t: 'text', label: 'Message', maxLen: 4096 },
+      $cross(pick) {
+        if (!empty(pick('templateId'))) return [];
+        return [...(pick('channel') === 'email' && empty(pick('subject')) ? [['subject', 'Subject is required for email']] : []),
+          ...(empty(pick('body')) ? [['body', 'Write a message or choose a template']] : [])];
+      },
+    },
+    // Website form posts (public): the visitor's own details.
+    webForm: {
+      name, email: email(), phone: { t: 'phone', label: 'Phone' }, organization: { t: 'text', label: 'Organization', maxLen: 120 },
+      $cross: (pick) => (empty(pick('email')) && empty(pick('phone')) ? [['email', 'Email or phone is required']] : []),
     },
     purchase: { item: title('Item', 120), amount: money('Amount') },
     deal: {
@@ -174,7 +224,11 @@
       subject: title('Subject', 200, false), body: { t: 'title', req: true, label: 'Message', minLen: 2, maxLen: 4096 },
       $cross: (pick) => (pick('channel') === 'email' && empty(pick('subject')) ? [['subject', 'Subject is required for email templates']] : []),
     },
-    campaign: { name: title('Name', 100), cost: money('Cost') },
+    campaign: {
+      name: title('Name', 100), cost: money('Cost'), channel: { t: 'enum', req: true, opts: CHANNELS, label: 'Channel' },
+      'audience.model': { t: 'enum', opts: ['Lead', 'Customer'], label: 'Audience' },
+      $cross: (pick) => campaignSteps(pick('steps'), pick('channel')).map((m) => ['steps', m]),
+    },
     workflow: { name: title('Name', 100) },
     broadcast: {
       name: title('Name', 100), body: { t: 'title', label: 'Message', maxLen: 4096 }, mediaUrl: { t: 'url', label: 'Image URL' },
@@ -207,8 +261,23 @@
       'audience.locations': { t: 'tags', label: 'Target locations' }, 'audience.interests': { t: 'tags', label: 'Interests' },
       'audience.ageMin': { t: 'number', int: true, min: 13, max: 100, label: 'Age from' }, 'audience.ageMax': { t: 'number', int: true, min: 13, max: 100, label: 'Age to' },
       notes: { t: 'text', label: 'Notes', maxLen: 2000 },
+      'utm.source': utm('UTM source'), 'utm.medium': utm('UTM medium'), 'utm.campaign': utm('UTM campaign'),
       $cross: (pick) => [...order(pick, 'startDate', 'endDate', 'endDate', 'End date must be after the start date'),
         ...(Number(pick('audience.ageMin')) > Number(pick('audience.ageMax')) ? [['audience.ageMax', 'Age to must be greater than Age from']] : [])],
+    },
+    // One day of ad performance (Ads > Performance data). Counts are whole numbers.
+    metric: {
+      campaign: { t: 'id', label: 'Campaign' }, date: { t: 'date', req: true, label: 'Date' },
+      impressions: { t: 'number', int: true, min: 0, max: 1e12, label: 'Impressions' }, clicks: { t: 'number', int: true, min: 0, max: 1e12, label: 'Clicks' },
+      spend: money('Spend'), leads: { t: 'number', int: true, min: 0, max: 1e9, label: 'Leads' }, conversions: { t: 'number', int: true, min: 0, max: 1e9, label: 'Conversions' },
+      revenue: money('Revenue'),
+      $cross: (pick) => (Number(pick('impressions')) > 0 && Number(pick('clicks') || 0) > Number(pick('impressions')) ? [['clicks', 'Clicks cannot be more than impressions']] : []),
+    },
+    // Ads > Creatives > Write with AI.
+    adCopy: {
+      product: { t: 'title', req: true, minLen: 2, maxLen: 500, label: 'Product / service' }, audience: { t: 'text', label: 'Audience', maxLen: 300 },
+      offer: { t: 'text', label: 'Offer', maxLen: 300 }, count: { t: 'number', int: true, min: 1, max: 6, label: 'How many variants' },
+      landingUrl: { t: 'url', label: 'Landing page URL', maxLen: 500 },
     },
     adCreative: {
       campaign: { t: 'id', req: true, label: 'Campaign' }, name: title('Name', 120),
@@ -228,6 +297,23 @@
       $cross: (pick) => [...order(pick, 'birthday', 'joinDate', 'birthday', 'Birthday must be before the joining date'), ...order(pick, 'joinDate', 'exitDate', 'exitDate', 'Exit date must be after the joining date')],
     },
     holiday: { name: title('Name', 80), date: { t: 'date', req: true, label: 'Date' } },
+    leave: {
+      from: { t: 'date', req: true, label: 'From' }, to: { t: 'date', req: true, label: 'To' }, reason: { t: 'text', label: 'Reason', maxLen: 500 },
+      $cross: (pick) => order(pick, 'from', 'to', 'to', 'To date must be on or after the from date'),
+    },
+    attendanceTimes: {
+      checkIn: { t: 'date', req: true, label: 'Check-in' }, checkOut: { t: 'date', label: 'Check-out' }, note: { t: 'text', label: 'Note', maxLen: 300 },
+      $cross: (pick) => order(pick, 'checkIn', 'checkOut', 'checkOut', 'Check-out must be after check-in'),
+    },
+    adjustment: { label: title('Adjustment', 60), amount: { t: 'number', req: true, min: -1e8, max: 1e8, label: 'Amount' } },
+    hrSettings: {
+      shiftStart: { t: 'pattern', re: /^([01]\d|2[0-3]):[0-5]\d$/, msg: 'Shift start must be a 24-hour time like 09:30', label: 'Shift start' },
+      graceMinutes: { t: 'number', int: true, min: 0, max: 180, label: 'Grace period' }, fullDayHours: { t: 'number', min: 1, max: 24, label: 'Hours in a full day' },
+      tzOffsetMinutes: { t: 'number', int: true, min: -720, max: 840, label: 'Timezone offset' },
+      'quotas.casual': { t: 'number', min: 0, max: 60, label: 'Casual leave per year' }, 'quotas.sick': { t: 'number', min: 0, max: 60, label: 'Sick leave per year' },
+      'quotas.earned': { t: 'number', min: 0, max: 60, label: 'Earned leave per year' },
+      pfRate: { t: 'number', min: 0, max: 100, label: 'Provident fund %' }, taxRate: { t: 'number', min: 0, max: 60, label: 'Tax (TDS) %' },
+    },
     // events are checked against the event list by the API (src/routes/admin.js).
     webhook: {
       name: title('Name', 80, false), url: { t: 'url', req: true, label: 'URL', maxLen: 2000 },
@@ -242,6 +328,25 @@
     },
     optout: { phone: { t: 'phone', req: true, label: 'Phone' }, reason: { t: 'text', label: 'Reason', maxLen: 200 } },
   };
+
+  // Drip campaign steps: [{ delayDays, subject, body }], 1-20 of them. Returns messages.
+  function campaignSteps(steps, channel) {
+    if (!Array.isArray(steps)) return ['Steps must be a list, e.g. [{"delayDays":0,"subject":"Hi","body":"Hello {{person.name}}"}]'];
+    if (!steps.length) return ['Add at least one step'];
+    if (steps.length > 20) return ['At most 20 steps'];
+    const out = [];
+    steps.forEach((s, i) => {
+      const at = `Step ${i + 1}`;
+      if (!s || typeof s !== 'object' || Array.isArray(s)) { out.push(`${at} must look like {"delayDays":0,"body":"…"}`); return; }
+      const d = s.delayDays;
+      if (d != null && d !== '' && !(Number.isInteger(Number(d)) && Number(d) >= 0 && Number(d) <= 365)) out.push(`${at}: delay days must be a whole number from 0 to 365`);
+      if (typeof s.body !== 'string' || !LETTER.test(s.body)) out.push(`${at}: write the message (it must contain words)`);
+      else if (s.body.length > 4096) out.push(`${at}: message is too long (max 4096 characters)`);
+      if (channel === 'email' && (typeof s.subject !== 'string' || !s.subject.trim())) out.push(`${at}: enter a subject for the email`);
+      else if (s.subject != null && String(s.subject).length > 200) out.push(`${at}: subject is too long (max 200 characters)`);
+    });
+    return out;
+  }
 
   // ---------- automation steps ----------
   const COND_OPS = ['eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'contains', 'in', 'exists'];

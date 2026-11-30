@@ -4,7 +4,7 @@ const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const config = require('../config');
 const { Company, User, Pipeline } = require('../models');
-const { HttpError } = require('../utils/helpers');
+const { HttpError, assertValid } = require('../utils/helpers');
 const { MODULE_KEYS } = require('../modules');
 
 const TTL = 15e3;
@@ -25,7 +25,10 @@ function invalidate(co) {
   byHost.clear();
 }
 
-async function createCompany({ companyName, name, email, password, ...licence }) {
+// Sign-up and the owner console's New client: the same name/email/password rules as the panels (public/rules.js 'signup').
+async function createCompany(data) {
+  assertValid(data, 'signup');
+  const { companyName, name, email, password, ...licence } = data;
   if (await User.exists({ email: email.toLowerCase() })) throw new HttpError(409, 'Email already registered');
   const company = await Company.create({ name: companyName, ...licence });
   await Pipeline.create({

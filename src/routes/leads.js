@@ -1,7 +1,7 @@
 const { Lead, Customer, Communication, User } = require('../models');
 const { crud } = require('../utils/crud');
 const { authorize } = require('../middleware/auth');
-const { HttpError } = require('../utils/helpers');
+const { HttpError, assertValid, pick } = require('../utils/helpers');
 const { logActivity, emit, notify } = require('../services/events');
 const ai = require('../services/ai');
 const { timeline, ownerDefault, need } = require('./shared');
@@ -72,16 +72,18 @@ c.router.get('/duplicates', authorize('leads', 'r'), async (req, res) => {
 });
 
 c.router.post('/:id/notes', authorize('leads', 'u'), async (req, res) => {
+  const { text } = assertValid(pick(req.body || {}, ['text']), 'note');
   const lead = await c.find(req);
-  lead.notes.push({ text: need(req.body.text, 'text is required'), by: req.user._id });
+  lead.notes.push({ text, by: req.user._id });
   await lead.save();
-  await logActivity(req.companyId, { kind: 'Lead', id: lead._id }, 'note', req.body.text, null, req.user._id);
+  await logActivity(req.companyId, { kind: 'Lead', id: lead._id }, 'note', text, null, req.user._id);
   res.status(201).json(lead.notes.at(-1));
 });
 
 c.router.post('/:id/attachments', authorize('leads', 'u'), async (req, res) => {
+  const file = assertValid(pick(req.body || {}, ['name', 'url']), 'link');
   const lead = await c.find(req);
-  lead.attachments.push({ name: need(req.body.name, 'name is required'), url: need(req.body.url, 'url is required') });
+  lead.attachments.push(file);
   await lead.save();
   res.status(201).json(lead.attachments.at(-1));
 });

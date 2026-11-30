@@ -195,8 +195,11 @@ router.post('/providers/voice/twilio', authorize('hubsetup', 'u'), validate(z.ob
 const actionSchema = z.object({ type: z.enum(bot.ACTION_TYPES) }).passthrough();
 const botSchema = z.object({
   channels: z.object({ sms: z.boolean(), whatsapp: z.boolean(), voice: z.boolean() }).partial().optional(),
-  name: z.string().min(1).max(40).optional(), persona: z.string().max(4000).optional(), tone: z.string().max(100).optional(), language: z.string().max(40).optional(),
-  knowledge: z.array(z.object({ q: z.string().max(500), a: z.string().max(2000) })).max(200).optional(),
+  name: z.string().trim().min(1).max(40).optional(), persona: z.string().max(4000).optional(), tone: z.string().max(100).optional(), language: z.string().max(40).optional(),
+  knowledge: z.array(z.object({
+    q: z.string().trim().min(1, 'Each knowledge-base entry needs a question').max(500, 'A knowledge-base question can be at most 500 characters'),
+    a: z.string().trim().min(1, 'Each knowledge-base entry needs an answer').max(2000, 'A knowledge-base answer can be at most 2000 characters'),
+  })).max(200).optional(),
   minConfidence: z.number().min(0).max(1).optional(), maxBotTurns: z.number().int().min(1).max(50).optional(),
   autoCreateLeads: z.boolean().optional(), handoffRoles: z.array(z.enum(M.ROLES)).optional(),
   optOutKeywords: z.array(z.string().min(1).max(40)).max(30).optional(), optOutReply: z.string().max(500).optional(), handoffReply: z.string().max(500).optional(),
@@ -372,7 +375,7 @@ router.get('/conversations/:id', authorize('inbox', 'r'), async (req, res) => {
   res.json({ conversation: c, messages, contact: contact && { kind: c.contact.kind, ...contact.toObject() }, dnd: await contacts.isOptedOut(req.companyId, c.phone, c.channel) });
 });
 
-router.post('/conversations/:id/reply', authorize('inbox', 'u'), validate(z.object({ body: z.string().min(1).max(4000) })), async (req, res) => {
+router.post('/conversations/:id/reply', authorize('inbox', 'u'), validate(z.object({ body: z.string().trim().min(1, 'Write a message').max(4000) })), async (req, res) => {
   const c = await loadConv(req);
   try { res.status(201).json(await inbox.agentReply(c, req.user, req.body.body)); }
   catch (e) { throw new HttpError(424, `Not delivered: ${e.message}`); }
@@ -414,10 +417,11 @@ router.post('/conversations/:id/suggest', authorize('inbox', 'r'), async (req, r
 
 // Start a chat with any number or CRM record.
 router.post('/conversations', authorize('inbox', 'u'), validate(z.object({
-  channel: z.enum(['sms', 'whatsapp']), body: z.string().min(1).max(4000),
+  channel: z.enum(['sms', 'whatsapp']), body: z.string().trim().min(1, 'Write a message').max(4000),
   phone: z.string().optional(), kind: z.enum(['Lead', 'Customer']).optional(), id: oid.optional(),
 })), async (req, res) => {
   const { channel, body, kind, id } = req.body;
+  if (!(kind && id)) assertValid({ phone: req.body.phone }, 'ivrCall');
   let contact, phone = normalize(req.body.phone);
   if (kind && id) {
     const doc = await M[kind].findOne({ _id: id, company: req.companyId, ...scopeFilter(req, kind === 'Lead' ? 'leads' : 'customers') });

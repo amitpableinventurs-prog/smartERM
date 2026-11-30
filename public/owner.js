@@ -32,6 +32,23 @@ function modal(title, body, buttons = []) {
   document.body.append(m);
   return close;
 }
+// Same field rules as the API (public/rules.js): bad inputs get a red outline and their message underneath until edited.
+function check(data, spec, els) {
+  const errs = Rules.validate(data, spec);
+  for (const el of Object.values(els)) {
+    el.classList.remove('invalid');
+    if (el.nextElementSibling?.classList.contains('ferr')) el.nextElementSibling.remove();
+  }
+  for (const e of errs) {
+    const el = els[e.path];
+    if (!el || el.classList.contains('invalid')) continue;
+    el.classList.add('invalid');
+    el.after(h('div', { class: 'ferr' }, e.message));
+    el.addEventListener('input', () => { el.classList.remove('invalid'); if (el.nextElementSibling?.classList.contains('ferr')) el.nextElementSibling.remove(); }, { once: true });
+  }
+  if (errs.length) { els[errs[0].path]?.focus(); throw new Error(errs.map((e) => e.message).join('\n')); }
+  return data;
+}
 const copyBtn = (text) => h('button', { class: 'btn sm sec', onclick: guard(async () => { await navigator.clipboard.writeText(text); toast('Copied'); }) }, 'Copy');
 
 let token = localStorage.getItem('owner_token');
@@ -104,7 +121,8 @@ function newClient(reload) {
       h('div', {}, h('label', {}, 'Company name'), f.companyName), h('div', {}, h('label', {}, 'Admin name'), f.name),
       h('div', {}, h('label', {}, 'Admin email (their login)'), f.email), h('div', {}, h('label', {}, 'Admin password'), f.password)),
     lic.el), [{ label: 'Create client', run: async () => {
-    const c = await api('/companies', { method: 'POST', body: { companyName: f.companyName.value, name: f.name.value, email: f.email.value, password: f.password.value, ...lic.values() } });
+    const who = check({ companyName: f.companyName.value, name: f.name.value, email: f.email.value, password: f.password.value }, 'signup', f);
+    const c = await api('/companies', { method: 'POST', body: { ...who, ...lic.values() } });
     toast('Client created');
     reload();
     openCompany(c.id, reload);
@@ -161,7 +179,7 @@ async function openCompany(id, reload) {
       h('button', { class: 'btn sec', onclick: guard(async () => { await api(`/companies/${id}/domains`, { method: 'POST', body: { host: domainIn.value } }); refresh(); }) }, 'Add domain'))),
     section(`Users (${c.users} active${c.maxUsers ? ' of ' + c.maxUsers : ''})`, users)),
   [
-    { label: 'Save licence', run: async () => { await api('/companies/' + id, { method: 'PATCH', body: { name: name.value, ...lic.values() } }); toast('Saved. Applies to the client right away.'); reload(); return false; } },
+    { label: 'Save licence', run: async () => { check({ name: name.value }, 'company', { name }); await api('/companies/' + id, { method: 'PATCH', body: { name: name.value.trim(), ...lic.values() } }); toast('Saved. Applies to the client right away.'); reload(); return false; } },
     c.status === 'suspended'
       ? { label: 'Reactivate', run: async () => { await api('/companies/' + id, { method: 'PATCH', body: { status: 'active' } }); toast('Reactivated'); reload(); refresh(); return false; } }
       : { label: 'Suspend', cls: 'bad', run: async () => {

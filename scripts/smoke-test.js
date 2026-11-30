@@ -262,6 +262,79 @@ async function waitFor(fn, ms = 8000) {
     assert.equal(a.sent + a.failed, 2);
   });
 
+  await test('validation: users, company, notes, links, payments, messages, campaigns, hub and web forms refuse bad input', async () => {
+    const refused = async (method, path, body, re, tok = admin) => {
+      const r = await call(method, path, body, tok);
+      assert.equal(r.status, 400, `${method} ${path} -> ${r.status} ${JSON.stringify(r.body).slice(0, 200)}`);
+      if (re) assert(re.test(r.body.error), r.body.error);
+    };
+    const lead = (await call('POST', '/api/leads?force=true', { name: 'Val Lead', email: 'val@x.test', phone: '+919800000011' }, admin)).body;
+    const cust = (await call('POST', '/api/customers', { name: 'Val Cust', email: 'valc@x.test' }, admin)).body;
+    const deal = (await call('POST', '/api/deals', { title: 'Val deal', value: 100 }, admin)).body;
+
+    // Sign-up, team members and Company Settings use the same name/email rules as leads.
+    await refused('POST', '/api/auth/register', { companyName: '!!!', name: 'Nora Name', email: 'nora@acme.test', password: 'password123' }, /Company name must contain letters/);
+    await refused('POST', '/api/auth/register', { companyName: 'Nora Co', name: '12345', email: 'nora@acme.test', password: 'password123' }, /Name cannot contain numbers/);
+    await refused('POST', '/api/users', { name: '<b>Bob</b>', email: 'bob@acme.test', password: 'password123', role: 'sales' }, /Name can only contain letters/);
+    await refused('PATCH', `/api/users/${salesId}`, { name: '99999' }, /Name cannot contain numbers/);
+    await refused('PATCH', `/api/users/${salesId}`, { branch: 'x'.repeat(61) }, /Branch is too long/);
+    await refused('PATCH', '/api/company', { name: '12345' }, /Company name must contain letters/);
+    await refused('PATCH', '/api/company', { settings: { adApprovalLimit: -1 } }, /Ad approval limit/);
+    // Only the ad approval limit is set here; the HR settings are left alone.
+    assert.equal((await call('PATCH', '/api/hr/settings', { graceMinutes: 15 }, admin)).status, 200);
+    assert.equal((await call('PATCH', '/api/company', { settings: { adApprovalLimit: 8000, hr: { graceMinutes: 'abc' } } }, admin)).status, 200);
+    assert.equal((await call('GET', '/api/hr/settings', null, admin)).body.graceMinutes, 15);
+    assert.equal((await call('GET', '/api/company', null, admin)).body.settings.adApprovalLimit, 8000);
+
+    // Notes, attachments and documents.
+    await refused('POST', `/api/leads/${lead._id}/notes`, { text: '   ' }, /Note is required/);
+    await refused('POST', `/api/leads/${lead._id}/notes`, { text: 'x'.repeat(5001) }, /Note is too long/);
+    assert.equal((await call('POST', `/api/leads/${lead._id}/notes`, { text: '  Called, will revert  ' }, admin)).body.text, 'Called, will revert');
+    await refused('POST', `/api/leads/${lead._id}/attachments`, { name: 'Quote', url: 'javascript:alert(1)' }, /full web address/);
+    await refused('POST', `/api/customers/${cust._id}/documents`, { name: 'KYC', url: 'hello' }, /full web address/);
+    assert.equal((await call('POST', `/api/customers/${cust._id}/documents`, { name: 'KYC', url: 'https://files.example.com/kyc.pdf' }, admin)).status, 201);
+    await refused('PATCH', `/api/leads/${lead._id}`, { customFields: { blob: 'x'.repeat(20000) } }, /Custom fields is too large/);
+    await refused('PATCH', `/api/leads/${lead._id}`, { status: 'lost', lostReason: 'x'.repeat(501) }, /Lost reason is too long/);
+
+    // Deal payments and close reasons.
+    await refused('POST', `/api/deals/${deal._id}/payments`, { amount: 0 }, /Amount must be more than 0/);
+    await refused('POST', `/api/deals/${deal._id}/payments`, { amount: 1e20 }, /Amount must be at most/);
+    await refused('POST', `/api/deals/${deal._id}/payments`, { amount: 10, method: 'x'.repeat(41) }, /Payment method is too long/);
+    await refused('POST', `/api/deals/${deal._id}/lose`, { reason: 'x'.repeat(501) }, /Reason is too long/);
+    assert.equal((await call('POST', `/api/deals/${deal._id}/payments`, { amount: 250, method: 'UPI' }, admin)).status, 201);
+
+    // Messages and logged calls/notes.
+    await refused('POST', '/api/communications/send', { channel: 'sms', kind: 'Lead', id: lead._id, body: '   ' }, /Write a message or choose a template/);
+    await refused('POST', '/api/communications/send', { channel: 'sms', kind: 'Lead', id: lead._id, body: 'x'.repeat(4097) }, /Message is too long/);
+    await refused('POST', '/api/communications/send', { channel: 'email', kind: 'Lead', id: lead._id, body: 'Hello' }, /Subject is required/);
+    await refused('POST', '/api/communications', { channel: 'note', body: '  ' }, /Write the note/);
+    await refused('POST', '/api/communications', { channel: 'call', body: 'x'.repeat(10001) }, /too long/);
+
+    // Drip campaign steps.
+    await refused('POST', '/api/campaigns', { name: 'Drip', channel: 'sms', steps: 'hello' }, /Steps must be a list/);
+    await refused('POST', '/api/campaigns', { name: 'Drip', channel: 'sms', steps: [{ delayDays: -3, body: '' }] }, /delay days must be a whole number.*write the message/);
+    await refused('POST', '/api/campaigns', { name: 'Drip', channel: 'email', steps: [{ body: 'Hello' }] }, /enter a subject/);
+
+    // Hub, ads and HR.
+    await refused('POST', '/api/hub/conversations', { channel: 'sms', phone: '12345678901234567890', body: 'Hi' }, /valid phone number/);
+    await refused('POST', '/api/hub/conversations', { channel: 'sms', phone: '+919800000011', body: '   ' }, /Write a message/);
+    await refused('PUT', '/api/hub/bot', { knowledge: [{ q: ' ', a: 'Yes' }] }, /needs a question/);
+    await refused('POST', '/api/ads/ai/copy', { product: 'Kitchens', landingUrl: 'javascript:alert(1)' }, /Landing page URL/);
+    // zod's messages are rewritten in the panels' words.
+    await refused('POST', '/api/hr/attendance/mark', { employee: '0'.repeat(24), date: '2026-13-45', status: 'present' }, /^Date must be a valid date$/);
+
+    // Public web form: the same checks as a lead typed into the panel.
+    for (const [body, re] of [
+      [{ name: 'Web Visitor', email: 'not-an-email' }, /valid email/], [{ name: 'Web Visitor', phone: '123' }, /valid phone/],
+      [{ name: '777777', email: 'v777@x.test' }, /Name cannot contain numbers/], [{ name: 'Web Visitor' }, /Email or phone is required/],
+    ]) await refused('POST', `/api/webhooks/form/${apiKey}`, body, re, null);
+    // JustDial: a malformed email is dropped, the enquiry is still taken.
+    const jd = await fetch(`${base}/api/webhooks/justdial/${apiKey}?${new URLSearchParams({ leadid: 'JD-VAL', name: 'Jai Dev', mobile: '9876500099', email: 'nope' })}`);
+    assert.equal(await jd.text(), 'RECEIVED');
+    const jdLead = (await call('GET', '/api/leads?q=Jai Dev', null, admin)).body.data[0];
+    assert(jdLead && jdLead.phone === '+919876500099' && !jdLead.email, JSON.stringify(jdLead));
+  });
+
   await test('AI: next best action, nl search, forecast, sentiment', async () => {
     const nba = await call('GET', `/api/ai/next-best-action/${leadId}`, null, admin);
     assert.equal(nba.status, 200);
@@ -1123,8 +1196,8 @@ async function waitFor(fn, ms = 8000) {
 
   await test('hub: panels & permissions for comm_manager, telecaller and sales', async () => {
     const tok = {};
-    for (const role of ['comm_manager', 'telecaller']) {
-      assert.equal((await call('POST', '/api/users', { name: role, email: `${role}@acme.test`, password: 'password123', role }, admin)).status, 201);
+    for (const [role, name] of [['comm_manager', 'Cora Comms'], ['telecaller', 'Tara Caller']]) {
+      assert.equal((await call('POST', '/api/users', { name, email: `${role}@acme.test`, password: 'password123', role }, admin)).status, 201);
       tok[role] = (await call('POST', '/api/auth/login', { email: `${role}@acme.test`, password: 'password123' })).body.accessToken;
     }
     const ov = await call('GET', '/api/hub/overview?days=7', null, tok.comm_manager);
@@ -1384,6 +1457,10 @@ async function waitFor(fn, ms = 8000) {
     const c = await call('POST', '/api/owner/companies', { companyName: 'HR Only Ltd', name: 'Hina', email: 'hina@hr.test', password: 'password123', modules: ['hr'], maxUsers: 2 }, own);
     assert.equal(c.status, 201, JSON.stringify(c.body));
     assert.match(c.body.activationKey, /^[A-Z2-9]{4}(-[A-Z2-9]{4}){3}$/);
+    // Client and admin names follow the sign-up rules.
+    assert.equal((await call('POST', '/api/owner/companies', { companyName: '???', name: 'Ola Owner', email: 'q1@hr.test', password: 'password123' }, own)).status, 400);
+    assert.equal((await call('POST', '/api/owner/companies', { companyName: 'Good Co', name: '42', email: 'q2@hr.test', password: 'password123' }, own)).status, 400);
+    assert.equal((await call('PATCH', `/api/owner/companies/${c.body.id}`, { name: '12345' }, own)).status, 400);
     const login = await call('POST', '/api/auth/login', { email: 'hina@hr.test', password: 'password123' });
     assert.deepEqual(login.body.workspace.modules, ['hr']);
     const hina = login.body.accessToken;

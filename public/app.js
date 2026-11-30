@@ -291,6 +291,15 @@ function form(fields, row = {}, spec) {
   return node;
 }
 
+// A small form in a modal: checked against the spec, then save(values). The API's field errors are marked too.
+function formModal(title, fields, spec, save) {
+  const f = form(fields, {}, spec);
+  modal(title, f, [{ label: 'Save', run: async () => {
+    const body = f.values();
+    try { await save(body); } catch (e) { if (e.details?.fields) f.showErrors(e.details.fields); throw e; }
+  } }]);
+}
+
 // ---------- generic list module ----------
 const LEAD_STAGES = ['new', 'contacted', 'qualified', 'proposal_sent', 'negotiation', 'won', 'lost'];
 const SOURCES = ['manual', 'website', 'form', 'referral', 'whatsapp', 'sms', 'ivr', 'bulk', 'event', 'ads', 'justdial', 'import'];
@@ -398,8 +407,10 @@ function messageModal(kind, row) {
       const m = /^Subject:\s*(.*)\n+/i.exec(r.text);
       if (m) { subject.value = m[1]; body.value = r.text.slice(m[0].length); } else body.value = r.text;
     }) }, 'Generate draft')]);
+  const els = { channel, templateId: tpl, subject, body };
   modal(`Message ${row.name}`, node, [{ label: 'Send', run: async () => {
-    await api('/communications/send', { method: 'POST', body: { channel: channel.value, kind, id: row._id, templateId: tpl.value || undefined, subject: subject.value || undefined, body: body.value || undefined } });
+    const payload = checkSpec({ channel: channel.value, kind, id: row._id, templateId: tpl.value || undefined, subject: subject.value || undefined, body: body.value || undefined }, 'message', els);
+    try { await api('/communications/send', { method: 'POST', body: payload }); } catch (e) { if (e.details?.fields) showErrors(e.details.fields, els); throw e; }
     toast('Message sent');
   } }]);
 }
@@ -411,8 +422,7 @@ async function assignModal(row, reload) {
 }
 
 function noteModal(path, row) {
-  const t = h('textarea', {});
-  modal('Add note', h('div', {}, t), [{ label: 'Save', run: async () => { await api(`${path}/${row._id}/notes`, { method: 'POST', body: { text: t.value } }); toast('Note added'); } }]);
+  formModal('Add note', [{ k: 'text', type: 'textarea', label: 'Note', req: true }], 'note', async (body) => { await api(`${path}/${row._id}/notes`, { method: 'POST', body }); toast('Note added'); });
 }
 
 // ---------- module configs ----------
@@ -454,8 +464,8 @@ MODULES.customers = { title: 'Customers', render: listModule({
 
 const dealActions = [
   { label: 'Won', perm: ['deals', 'u'], show: (r) => r.status === 'open', run: async (r, reload) => { await api(`/deals/${r._id}/win`, { method: 'POST', body: {} }); toast('Deal won 🎉'); reload(); } },
-  { label: 'Lost', perm: ['deals', 'u'], show: (r) => r.status === 'open', run: async (r, reload) => { const reason = prompt('Reason for losing?'); if (reason === null) return; await api(`/deals/${r._id}/lose`, { method: 'POST', body: { reason } }); reload(); } },
-  { label: 'Payment', perm: ['deals', 'u'], run: async (r, reload) => { const a = prompt('Amount received?'); if (!a) return; await api(`/deals/${r._id}/payments`, { method: 'POST', body: { amount: Number(a) } }); toast('Payment recorded'); reload(); } },
+  { label: 'Lost', perm: ['deals', 'u'], show: (r) => r.status === 'open', run: (r, reload) => formModal('Mark deal lost', [{ k: 'reason', type: 'textarea', label: 'Reason for losing (optional)' }], 'reason', async (body) => { await api(`/deals/${r._id}/lose`, { method: 'POST', body }); toast('Deal marked lost'); reload(); }) },
+  { label: 'Payment', perm: ['deals', 'u'], run: (r, reload) => formModal('Record payment', [{ k: 'amount', type: 'number', label: 'Amount received', req: true }, { k: 'method', label: 'Method (cash, UPI, bank transfer…)' }], 'payment', async (body) => { await api(`/deals/${r._id}/payments`, { method: 'POST', body }); toast('Payment recorded'); reload(); }) },
 ];
 MODULES.deals = { title: 'Deals', render: async (root) => {
   const board = h('div', {});
@@ -493,7 +503,7 @@ MODULES.tasks = { title: 'Tasks', render: listModule({
 }) };
 
 MODULES.communications = { title: 'Communications', render: listModule({
-  res: 'communications', path: '/communications', title: 'Call / note', search: false, filterField: 'channel', filterOpts: ['email', 'whatsapp', 'sms', 'call', 'note'], noDelete: true,
+  res: 'communications', path: '/communications', title: 'Call / note', spec: 'commLog', search: false, filterField: 'channel', filterOpts: ['email', 'whatsapp', 'sms', 'call', 'note'], noDelete: true,
   cols: [{ k: 'createdAt', label: 'When', date: true }, { k: 'channel' }, { k: 'direction' }, { k: 'to' }, { k: 'from' }, { k: 'subject' }, { k: 'body' }, { k: 'status', pill: true }, { k: 'sentiment', pill: true }],
   fields: [{ k: 'channel', type: 'select', opts: ['call', 'note'], req: true }, { k: 'body', type: 'textarea', label: 'Notes / transcript' }, { k: 'durationSec', type: 'number', label: 'Duration (sec)' }, { k: 'relatedTo.kind', type: 'select', opts: ['Lead', 'Customer'] }, { k: 'relatedTo.id', label: 'Lead/Customer ID' }],
   actions: [{ label: 'AI analyze', perm: ['ai', 'r'], show: (r) => !!r.body, run: async (r, reload) => { const a = await api(`/communications/${r._id}/analyze`, { method: 'POST' }); modal('AI analysis', h('div', {}, pill(a.sentiment), h('p', {}, a.summary))); reload(); } }],
@@ -685,7 +695,7 @@ MODULES.ai = { title: 'AI Assistant', render: async (root) => {
 } };
 
 MODULES.users = { title: 'Team & Users', render: listModule({
-  res: 'users', path: '/users', title: 'User', search: false, noDelete: true, filterField: 'role', filterOpts: ['super_admin', 'admin', 'manager', 'sales', 'support', 'ads_manager', 'hr_manager', 'comm_manager', 'telecaller'],
+  res: 'users', path: '/users', title: 'User', spec: 'user', search: false, noDelete: true, filterField: 'role', filterOpts: ['super_admin', 'admin', 'manager', 'sales', 'support', 'ads_manager', 'hr_manager', 'comm_manager', 'telecaller'],
   cols: [{ k: 'name', who: true }, { k: 'email' }, { k: 'role', pill: true }, { k: 'branch' }, { k: 'active', pill: true }],
   fields: [{ k: 'name', req: true }, { k: 'email', req: true, createOnly: true }, { k: 'password', type: 'password', label: 'Password (min 8)' }, { k: 'role', type: 'select', opts: ['admin', 'manager', 'sales', 'support', 'ads_manager', 'hr_manager', 'comm_manager', 'telecaller'], req: true }, { k: 'branch' }, { k: 'active', type: 'checkbox', editOnly: true }],
 }) };
@@ -782,7 +792,11 @@ MODULES.company = { title: 'Company Settings', render: async (root) => {
     isAdmin() && [h('label', {}, 'API key (for web-form webhook: POST /api/webhooks/form/<key>)'), key,
       h('label', {}, 'JustDial lead push URL (send it to your JustDial account manager; new enquiries become leads with source "justdial")'), jd],
     h('div', { class: 'acts' }, can('company', 'u') && h('button', { class: 'btn sec', onclick: guard(async () => { const k = (await api('/company/rotate-api-key', { method: 'POST' })).apiKey; key.textContent = k; jd.textContent = jdUrl(k); toast('Key rotated. Update the JustDial URL too.'); }) }, 'Rotate API key'),
-      can('company', 'u') && h('button', { class: 'btn', onclick: guard(async () => { await api('/company', { method: 'PATCH', body: { name: name.value } }); toast('Saved'); }) }, 'Save'))));
+      can('company', 'u') && h('button', { class: 'btn', onclick: guard(async () => {
+        const body = checkSpec({ name: name.value }, 'company', { name });
+        try { await api('/company', { method: 'PATCH', body }); } catch (e) { if (e.details?.fields) showErrors(e.details.fields, { name }); throw e; }
+        toast('Saved');
+      }) }, 'Save'))));
 } };
 
 // ================= Webhooks (admins) =================
@@ -1030,7 +1044,7 @@ function metricModal(preset, done) {
     { k: 'date', type: 'datetime', label: 'Date', req: true },
     { k: 'impressions', type: 'number' }, { k: 'clicks', type: 'number' }, { k: 'spend', type: 'number', label: 'Spend' },
     { k: 'leads', type: 'number' }, { k: 'conversions', type: 'number' }, { k: 'revenue', type: 'number', label: 'Revenue from ads' },
-  ], { date: new Date() });
+  ], { date: new Date() }, 'metric');
   modal('Add daily performance data', h('div', {}, h('p', { class: 'muted', style: 'margin:0' }, 'Saving a date that already exists updates it.'), f), [{ label: 'Save', run: async () => {
     const body = f.values(); if (preset) body.campaign = preset;
     await api('/ads/metrics', { method: 'POST', body }); toast('Saved'); done && done();
@@ -1153,7 +1167,7 @@ MODULES.adcampaigns = { title: 'Ad Campaigns', render: listModule({
   actions: [
     { label: 'Launch', perm: ['ads', 'u'], show: (r) => r.status === 'draft', run: async (r, reload) => { const x = await api(`/ads/campaigns/${r._id}/launch`, { method: 'POST' }); toast(x.message || 'Campaign is live'); reload(); } },
     { label: 'Approve', show: (r) => r.status === 'pending_approval' && APPROVERS.includes(S.user.role), run: async (r, reload) => { await api(`/ads/campaigns/${r._id}/approve`, { method: 'POST' }); toast('Approved'); reload(); } },
-    { label: 'Reject', show: (r) => r.status === 'pending_approval' && APPROVERS.includes(S.user.role), run: async (r, reload) => { const reason = prompt('Reason?'); if (reason === null) return; await api(`/ads/campaigns/${r._id}/reject`, { method: 'POST', body: { reason } }); reload(); } },
+    { label: 'Reject', show: (r) => r.status === 'pending_approval' && APPROVERS.includes(S.user.role), run: (r, reload) => formModal('Reject campaign', [{ k: 'reason', type: 'textarea', label: 'Reason (shown to the campaign owner)' }], 'reason', async (body) => { await api(`/ads/campaigns/${r._id}/reject`, { method: 'POST', body }); toast('Sent back to draft'); reload(); }) },
     { label: 'Pause', perm: ['ads', 'u'], show: (r) => r.status === 'active', run: async (r, reload) => { await api(`/ads/campaigns/${r._id}/pause`, { method: 'POST' }); reload(); } },
     { label: 'Resume', perm: ['ads', 'u'], show: (r) => r.status === 'paused', run: async (r, reload) => { await api(`/ads/campaigns/${r._id}/resume`, { method: 'POST' }); reload(); } },
     { label: 'Performance', run: async (r) => { const p = await api(`/ads/campaigns/${r._id}/performance?days=30`);
@@ -1186,7 +1200,7 @@ MODULES.adcreatives = { title: 'Creatives & A/B Tests', render: listModule({
       { k: 'product', label: 'Product / service', req: true }, { k: 'audience', label: 'Who it is for (city, age, interest…)' }, { k: 'offer', label: 'Offer (only real ones; the AI never invents discounts)' },
       { k: 'language', type: 'select', opts: ['English', 'Hinglish', 'Hindi', 'Marathi', 'Gujarati', 'Tamil', 'Telugu', 'Bengali'], req: true }, { k: 'tone', type: 'select', opts: ['friendly', 'premium', 'urgent', 'professional', 'fun'], req: true },
       { k: 'platform', type: 'select', opts: ['meta', 'google'], req: true }, { k: 'count', type: 'number', label: 'How many variants (1-6)' }, { k: 'landingUrl', label: 'Landing page URL' },
-    ], { count: 3 });
+    ], { count: 3 }, 'adCopy');
     const sel = f.querySelector('select'); [...sel.options].forEach((o) => { const c = camps.find((x) => x._id === o.value); if (c) o.textContent = c.name; });
     const out = h('div', { style: 'margin-top:12px' });
     let last;
@@ -1417,7 +1431,7 @@ MODULES.hrattend = { title: 'Attendance', render: async (root) => {
           h('td', { class: 'acts-cell' }, can('hr', 'c') && [
             h('button', { class: 'btn sm sec', onclick: () => mark(x.employee.id, 'present') }, 'P'), h('button', { class: 'btn sm sec', onclick: () => mark(x.employee.id, 'half_day') }, '½'),
             h('button', { class: 'btn sm sec', onclick: () => mark(x.employee.id, 'absent') }, 'A'), h('button', { class: 'btn sm sec', onclick: () => mark(x.employee.id, 'leave', { leaveType: 'casual' }) }, 'L'),
-            h('button', { class: 'btn sm sec', onclick: () => { const f = form([{ k: 'checkIn', type: 'datetime', label: 'Check-in', req: true }, { k: 'checkOut', type: 'datetime', label: 'Check-out' }, { k: 'note' }], { checkIn: x.checkIn || `${date.value}T09:30:00` , checkOut: x.checkOut });
+            h('button', { class: 'btn sm sec', onclick: () => { const f = form([{ k: 'checkIn', type: 'datetime', label: 'Check-in', req: true }, { k: 'checkOut', type: 'datetime', label: 'Check-out' }, { k: 'note' }], { checkIn: x.checkIn || `${date.value}T09:30:00` , checkOut: x.checkOut }, 'attendanceTimes');
               modal(`Set times — ${x.employee.name}`, f, [{ label: 'Save', run: async () => { await api('/hr/attendance/mark', { method: 'POST', body: { employee: x.employee.id, date: date.value, ...f.values() } }); drawDaily(); } }]); } }, 'Times')]))))))),
       h('p', { class: 'muted' }, 'P = present, ½ = half day, A = absent, L = casual leave. Employees punch in/out themselves from My Space; use these buttons to correct or fill in.'));
   }
@@ -1440,11 +1454,11 @@ MODULES.hrleave = { title: 'Leave Requests', render: listModule({
   res: 'hr', path: '/hr/leaves', title: 'Leave', search: false, noDelete: true, filterField: 'status', filterOpts: ['pending', 'approved', 'rejected', 'cancelled'],
   cols: [{ k: 'employee.name', label: 'Employee' }, { k: 'type', pill: true }, { k: 'from', date: true }, { k: 'to', date: true }, { k: 'days' }, { k: 'reason' }, { k: 'status', pill: true }, { k: 'decisionNote', label: 'Note' }],
   barExtra: [{ label: 'Add leave for an employee', show: () => can('hr', 'c'), run: (reload) => {
-    const f = form([{ k: 'employee', type: 'ref', src: '/hr/employees', label: 'Employee', req: true }, { k: 'type', type: 'select', opts: LEAVE_TYPES, req: true }, { k: 'from', type: 'date', req: true }, { k: 'to', type: 'date', req: true }, { k: 'halfDay', type: 'checkbox', label: 'Half day' }, { k: 'reason' }]);
+    const f = form([{ k: 'employee', type: 'ref', src: '/hr/employees', label: 'Employee', req: true }, { k: 'type', type: 'select', opts: LEAVE_TYPES, req: true }, { k: 'from', type: 'date', req: true }, { k: 'to', type: 'date', req: true }, { k: 'halfDay', type: 'checkbox', label: 'Half day' }, { k: 'reason' }], {}, 'leave');
     modal('New leave request', f, [{ label: 'Create', run: async () => { await api('/hr/leaves', { method: 'POST', body: f.values() }); toast('Request created'); reload(); } }]); } }],
   actions: [
     { label: 'Approve', perm: ['hr', 'u'], show: (r) => r.status === 'pending', run: async (r, reload) => { await api(`/hr/leaves/${r._id}/approve`, { method: 'POST', body: {} }); toast('Approved — attendance updated'); reload(); } },
-    { label: 'Reject', perm: ['hr', 'u'], show: (r) => r.status === 'pending', run: async (r, reload) => { const note = prompt('Reason (optional)'); if (note === null) return; await api(`/hr/leaves/${r._id}/reject`, { method: 'POST', body: { note } }); reload(); } },
+    { label: 'Reject', perm: ['hr', 'u'], show: (r) => r.status === 'pending', run: (r, reload) => formModal('Reject leave', [{ k: 'note', type: 'textarea', label: 'Reason (optional)' }], { note: { t: 'text', label: 'Reason', maxLen: 500 } }, async (body) => { await api(`/hr/leaves/${r._id}/reject`, { method: 'POST', body }); toast('Leave rejected'); reload(); }) },
     { label: 'Cancel', perm: ['hr', 'u'], show: (r) => ['pending', 'approved'].includes(r.status), run: async (r, reload) => { if (!confirm('Cancel this leave?')) return; await api(`/hr/leaves/${r._id}/cancel`, { method: 'POST' }); reload(); } },
   ],
 }) };
@@ -1470,7 +1484,7 @@ MODULES.hrpayroll = { title: 'Payroll', render: async (root) => {
       h('div', { class: 'tw' }, h('table', {}, h('thead', {}, h('tr', {}, ['Employee', 'Paid / working days', 'Gross', 'Loss of pay', 'PF', 'Net pay', ''].map((x) => h('th', {}, x)))),
         h('tbody', {}, d.payslips.map((s) => h('tr', {}, h('td', {}, h('b', {}, s.snapshot.name), h('small', { class: 'muted', style: 'display:block' }, s.snapshot.employeeCode)), h('td', {}, `${s.paidDays} / ${s.workingDays}`), h('td', {}, money(s.gross)), h('td', {}, money(s.lossOfPay)), h('td', {}, money(s.pf)), h('td', {}, h('b', {}, money(s.netPay))),
           h('td', { class: 'acts-cell' }, h('button', { class: 'btn sm sec', onclick: () => payslipModal(s) }, 'Payslip'),
-            draft && can('hr', 'u') && h('button', { class: 'btn sm sec', onclick: () => { const f = form([{ k: 'label', label: 'Adjustment (e.g. Bonus, Advance recovery)', req: true }, { k: 'amount', type: 'number', label: 'Amount (+ adds, − deducts)', req: true }]);
+            draft && can('hr', 'u') && h('button', { class: 'btn sm sec', onclick: () => { const f = form([{ k: 'label', label: 'Adjustment (e.g. Bonus, Advance recovery)', req: true }, { k: 'amount', type: 'number', label: 'Amount (+ adds, − deducts)', req: true }], {}, 'adjustment');
               modal(`Adjust — ${s.snapshot.name}`, h('div', {}, s.adjustments.length ? h('p', { class: 'muted' }, 'Existing: ' + s.adjustments.map((a) => `${a.label} ${a.amount}`).join(', ')) : null, f), [
                 { label: 'Add', run: async () => { await api('/hr/payroll/payslips/' + s._id, { method: 'PATCH', body: { adjustments: [...s.adjustments.map(({ label, amount }) => ({ label, amount })), f.values()] } }); toast('Updated'); openRun(id); load(); } },
                 s.adjustments.length && { label: 'Clear all', cls: 'sec', run: async () => { await api('/hr/payroll/payslips/' + s._id, { method: 'PATCH', body: { adjustments: [] } }); openRun(id); load(); } }].filter(Boolean)); } }, 'Adjust'))))))));
@@ -1501,7 +1515,7 @@ MODULES.hrsettings = { title: 'HR Settings', render: async (root) => {
     { k: 'tzOffsetMinutes', type: 'number', label: 'Timezone offset from UTC, minutes (India = 330)' },
     { k: 'quotas.casual', type: 'number', label: 'Casual leave per year' }, { k: 'quotas.sick', type: 'number', label: 'Sick leave per year' }, { k: 'quotas.earned', type: 'number', label: 'Earned leave per year' },
     { k: 'pfRate', type: 'number', label: 'Provident fund % of basic' }, { k: 'taxRate', type: 'number', label: 'Tax (TDS) % of earned salary' },
-  ], s);
+  ], s, 'hrSettings');
   const off = DAYS.map((d, i) => h('label', { style: 'display:inline-flex;gap:6px;align-items:center;margin:0 14px 0 0;font-size:13px;color:var(--ink)' }, h('input', { type: 'checkbox', style: 'width:auto', checked: s.weekOff.includes(i), 'data-d': i }), d));
   root.append(h('div', { class: 'card', style: 'max-width:640px' }, f, h('label', {}, 'Weekly off days'), h('div', {}, off),
     h('div', { class: 'acts' }, h('button', { class: 'btn', onclick: guard(async () => { const body = f.values(); body.weekOff = off.map((l) => l.querySelector('input')).filter((i) => i.checked).map((i) => +i.dataset.d); await api('/hr/settings', { method: 'PATCH', body }); toast('Settings saved'); }) }, 'Save settings'))),
@@ -1561,7 +1575,7 @@ MODULES.myspace = { title: 'My Space', render: async (root) => {
   }
 
   function applyModal() {
-    const f = form([{ k: 'type', type: 'select', opts: LEAVE_TYPES, req: true }, { k: 'from', type: 'date', req: true }, { k: 'to', type: 'date', req: true }, { k: 'halfDay', type: 'checkbox', label: 'Half day (single date only)' }, { k: 'reason', type: 'textarea' }]);
+    const f = form([{ k: 'type', type: 'select', opts: LEAVE_TYPES, req: true }, { k: 'from', type: 'date', req: true }, { k: 'to', type: 'date', req: true }, { k: 'halfDay', type: 'checkbox', label: 'Half day (single date only)' }, { k: 'reason', type: 'textarea' }], {}, 'leave');
     modal('Apply for leave', f, [{ label: 'Submit', run: async () => { await api('/me/leaves', { method: 'POST', body: f.values() }); toast('Leave request sent to HR'); drawSide(); } }]);
   }
 
@@ -1629,8 +1643,9 @@ function loginScreen() {
   const inner = h('div', { class: 'inner' });
   const artBrand = h('span', {}, 'Smart CRM');
   const siteName = () => site.tenant && (site.tenant.branding?.appName || site.tenant.name);
-  async function submit(body) {
-    const r = await api('/auth/' + mode, { method: 'POST', body });
+  async function submit(body, f) {
+    let r;
+    try { r = await api('/auth/' + mode, { method: 'POST', body }); } catch (e) { if (e.details?.fields) f?.showErrors(e.details.fields); throw e; }
     saveSession(r); render();
   }
   const draw = () => {
@@ -1641,8 +1656,8 @@ function loginScreen() {
     const fields = mode === 'login'
       ? [{ k: 'email', req: true, label: 'Email' }, { k: 'password', type: 'password', req: true, label: 'Password' }]
       : [{ k: 'companyName', req: true, label: 'Company name' }, { k: 'name', req: true, label: 'Your name' }, { k: 'email', req: true, label: 'Email' }, { k: 'password', type: 'password', req: true, label: 'Password (min 8 characters)' }];
-    const f = form(fields);
-    const fm = h('form', { onsubmit: guard(async (e) => { e.preventDefault(); await submit(f.values()); }) }, f, h('button', { class: 'btn', type: 'submit' }, mode === 'login' ? 'Sign in' : 'Create account'));
+    const f = form(fields, {}, mode === 'login' ? 'login' : 'signup');
+    const fm = h('form', { onsubmit: guard(async (e) => { e.preventDefault(); await submit(f.values(), f); }) }, f, h('button', { class: 'btn', type: 'submit' }, mode === 'login' ? 'Sign in' : 'Create account'));
     setKids(inner, 
       h('h2', {}, mode === 'login' ? (siteName() ? `Sign in to ${siteName()}` : 'Welcome back') : 'Create your workspace'),
       h('p', { class: 'muted', style: 'margin:0 0 6px' }, mode === 'login' ? 'Sign in to your CRM panel' : 'You will be the Super Admin'),

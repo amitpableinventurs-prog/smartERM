@@ -27,6 +27,46 @@ function mongooseMessage(e) {
   }
 }
 
+// zod's own messages ("Too small: expected string to have >=2 characters", "Invalid input: expected date, received Date")
+// are rewritten in the panels' words. Messages written into a schema are kept as they are.
+const ZOD_TYPE = { number: 'a number', int: 'a whole number', date: 'a valid date', string: 'text', boolean: 'yes or no', array: 'a list', object: 'a set of fields' };
+function zodMessage(i) {
+  if (!/^(Invalid|Too (small|big)|Unrecognized)/.test(i.message)) return i.message;
+  const path = i.path || [];
+  const names = path.filter((p) => typeof p !== 'number');
+  const index = path.filter((p) => typeof p === 'number').pop();
+  const l = (names.length ? label(names.join('.')) : 'Input') + (index != null ? ` (item ${index + 1})` : '');
+  switch (i.code) {
+    case 'invalid_type':
+      return /received undefined$/.test(i.message) ? `${l} is required` : `${l} must be ${ZOD_TYPE[i.expected] || 'a valid value'}`;
+    case 'too_small': {
+      const n = Number(i.minimum);
+      if (i.origin === 'string') return n <= 1 ? `${l} is required` : `${l} must be at least ${n} characters`;
+      if (i.origin === 'array' || i.origin === 'set') return `${l}: add at least ${n}`;
+      if (i.origin === 'date') return `${l} is too early`;
+      return `${l} must be ${i.inclusive === false ? `more than ${n}` : n === 0 ? '0 or more' : `at least ${n}`}`;
+    }
+    case 'too_big': {
+      const n = Number(i.maximum);
+      if (i.origin === 'string') return `${l} is too long (max ${n} characters)`;
+      if (i.origin === 'array' || i.origin === 'set') return `${l}: at most ${n} items`;
+      if (i.origin === 'date') return `${l} is too late`;
+      return `${l} must be ${i.inclusive === false ? `less than ${n}` : `at most ${n}`}`;
+    }
+    case 'invalid_format':
+      if (i.format === 'email') return `${l} must be a valid email address, e.g. name@example.com`;
+      if (i.format === 'url') return `${l} must be a full web address starting with http:// or https://`;
+      if (/date|time/.test(i.format)) return `${l} must be a valid date`;
+      return `${l} is not in the right format`;
+    case 'invalid_value':
+      return i.values?.length ? `${l} must be one of: ${i.values.join(', ')}` : `${l} is not valid`;
+    case 'unrecognized_keys':
+      return `Unknown field${i.keys?.length > 1 ? 's' : ''}: ${(i.keys || []).join(', ')}`;
+    default:
+      return `${l} is not valid`;
+  }
+}
+
 function notFound(req, res) {
   res.status(404).json({ error: `Route not found: ${req.method} ${req.originalUrl}` });
 }
@@ -34,7 +74,7 @@ function notFound(req, res) {
 // eslint-disable-next-line no-unused-vars
 function errorHandler(err, req, res, _next) {
   if (err instanceof ZodError) {
-    const fields = err.issues.map((i) => ({ path: i.path.join('.'), message: i.path.length ? `${label(i.path.join('.'))}: ${i.message}` : i.message }));
+    const fields = err.issues.map((i) => ({ path: i.path.join('.'), message: zodMessage(i) }));
     return res.status(400).json({ error: fields.map((f) => f.message).join('; '), details: { fields } });
   }
   if (err.name === 'ValidationError' && err.errors) {
@@ -68,4 +108,4 @@ function audit(resource) {
   };
 }
 
-module.exports = { validate, notFound, errorHandler, audit };
+module.exports = { validate, notFound, errorHandler, audit, zodMessage };

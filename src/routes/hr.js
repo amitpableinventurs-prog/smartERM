@@ -201,7 +201,9 @@ leaves.post('/', authorize('hr', 'c'), validate(z.object({ employee: z.string().
 const decide = (approve) => async (req, res) => {
   const lr = await M.LeaveRequest.findOne({ _id: req.params.id, company: req.companyId });
   if (!lr) throw new HttpError(404, 'Leave request not found');
-  res.json(await leave.decideLeave({ request: lr, approve, user: req.user, note: req.body?.note }));
+  const note = req.body?.note == null ? undefined : String(req.body.note).trim();
+  if (note && note.length > 500) throw new HttpError(400, 'Note is too long (max 500 characters)', { fields: [{ path: 'note', message: 'Note is too long (max 500 characters)' }] });
+  res.json(await leave.decideLeave({ request: lr, approve, user: req.user, note: note || undefined }));
 };
 leaves.post('/:id/approve', authorize('hr', 'u'), decide(true));
 leaves.post('/:id/reject', authorize('hr', 'u'), decide(false));
@@ -254,7 +256,7 @@ payroll.get('/runs/:id', authorize('hr', 'r'), async (req, res) => {
   res.json({ run, payslips: await M.Payslip.find({ run: run._id }).populate('employee', 'name employeeCode department').sort('snapshot.employeeCode') });
 });
 
-payroll.patch('/payslips/:id', authorize('hr', 'u'), validate(z.object({ adjustments: z.array(z.object({ label: z.string().min(1).max(60), amount: z.number().finite() })).max(20) })), async (req, res) => {
+payroll.patch('/payslips/:id', authorize('hr', 'u'), validate(z.object({ adjustments: z.array(z.object({ label: z.string().trim().min(1, 'Each adjustment needs a label').max(60), amount: z.number().finite().min(-1e8).max(1e8) })).max(20) })), async (req, res) => {
   const slip = await M.Payslip.findOne({ _id: req.params.id, company: req.companyId });
   if (!slip) throw new HttpError(404, 'Payslip not found');
   const run = await M.PayrollRun.findById(slip.run);

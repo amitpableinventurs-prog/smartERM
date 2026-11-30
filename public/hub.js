@@ -320,7 +320,7 @@ MODULES.inbox = { title: 'Inbox', render: async (root) => {
     const d = await api('/hub/conversations/' + id);
     if (!refresh || !parts || parts.id !== id) {
       st.sel = id;
-      const body = el.area('', { rows: 2, placeholder: 'Type a reply… (Enter to send, Shift+Enter for a new line)' });
+      const body = el.area('', { rows: 2, maxlength: 4000, placeholder: 'Type a reply… (Enter to send, Shift+Enter for a new line)' });
       const send = guard(async () => {
         if (!body.value.trim()) return;
         await api(`/hub/conversations/${id}/reply`, { method: 'POST', body: { body: body.value } });
@@ -367,9 +367,10 @@ MODULES.inbox = { title: 'Inbox', render: async (root) => {
   function newChat() {
     const channel = el.select([['whatsapp', 'WhatsApp'], ['sms', 'SMS']], 'whatsapp');
     const phone = el.input('', { placeholder: '9876543210 or +91…' });
-    const body = el.area('', { rows: 4 });
+    const body = el.area('', { rows: 4, maxlength: 4000 });
     modal('New conversation', h('div', {}, fld('Channel', channel), fld('Phone', phone, 'Matched to the CRM; unknown numbers become new leads.'), fld('Message', body)), [{ label: 'Send', run: async () => {
-      const c = await api('/hub/conversations', { method: 'POST', body: { channel: channel.value, phone: phone.value, body: body.value } });
+      const msg = checkSpec({ phone: phone.value, body: body.value }, { phone: { t: 'phone', req: true, label: 'Phone' }, body: { t: 'text', req: true, label: 'Message', maxLen: 4000 } }, { phone, body });
+      const c = await api('/hub/conversations', { method: 'POST', body: { channel: channel.value, ...msg } });
       st.view = 'open'; await loadList(); openConv(c._id);
     } }]);
   }

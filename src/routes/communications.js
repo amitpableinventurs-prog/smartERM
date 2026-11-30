@@ -3,7 +3,7 @@ const M = require('../models');
 const { crud } = require('../utils/crud');
 const { authorize, scopeFilter } = require('../middleware/auth');
 const { validate } = require('../middleware/common');
-const { HttpError, render } = require('../utils/helpers');
+const { HttpError, render, assertValid } = require('../utils/helpers');
 const comm = require('../services/communication');
 const { logActivity } = require('../services/events');
 const ai = require('../services/ai');
@@ -14,6 +14,7 @@ const KINDS = { Lead: M.Lead, Customer: M.Customer };
 const c = crud({
   Model: M.Communication,
   resource: 'communications',
+  spec: 'commLog',
   filters: ['channel', 'direction', 'status', 'relatedTo.id', 'campaign'],
   scope: false,
   hooks: {
@@ -36,6 +37,7 @@ const sendSchema = z.object({
 });
 
 c.router.post('/send', authorize('communications', 'c'), validate(sendSchema), async (req, res) => {
+  assertValid(req.body, 'message');
   const { channel, kind, id, templateId } = req.body;
   const person = await KINDS[kind].findOne({ _id: id, company: req.companyId, ...scopeFilter(req, kind === 'Lead' ? 'leads' : 'customers') });
   if (!person) throw new HttpError(404, `${kind} not found`);

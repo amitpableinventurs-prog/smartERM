@@ -3,7 +3,8 @@ const express = require('express');
 const crypto = require('crypto');
 const M = require('../models');
 const config = require('../config');
-const { HttpError } = require('../utils/helpers');
+const { HttpError, assertValid } = require('../utils/helpers');
+const Rules = require('../../public/rules');
 const { accessProblem } = require('../modules');
 const { logActivity, emit } = require('../services/events');
 const ai = require('../services/ai');
@@ -30,6 +31,8 @@ function requireSecret(req) {
 }
 
 const str = (v, max = 500) => (typeof v === 'string' ? v.slice(0, max) : undefined);
+// Extra form fields are kept on the lead as custom fields, each cut to 2000 characters.
+const extraValue = (v) => (typeof v === 'number' || typeof v === 'boolean' || v == null ? v : (typeof v === 'string' ? v : JSON.stringify(v)).slice(0, 2000));
 
 async function newLead(company, fields) {
   const lead = await M.Lead.create({ company, ...fields });
@@ -42,18 +45,22 @@ async function newLead(company, fields) {
 // Website/landing-page form -> lead. Existing contact (same email/phone) is not duplicated.
 router.post('/form/:apiKey', async (req, res) => {
   const co = await companyFromKey(req, req.params.apiKey);
-  const { name, email, phone, organization, message, source, utm_campaign: utmCampaign, utm_source: utmSource, utm_medium: utmMedium, utm_content: utmContent, ...extra } = req.body || {};
-  if (!str(name) || !(str(email) || str(phone))) throw new HttpError(400, 'name and email or phone are required');
-  const or = [str(email) && { email: email.toLowerCase().trim() }, str(phone) && { phone: phone.trim() }].filter(Boolean);
+  const { name: _n, email: _e, phone: _p, organization: _o, message, source, utm_campaign: utmCampaign, utm_source: utmSource, utm_medium: utmMedium, utm_content: utmContent, ...extra } = req.body || {};
+  // The visitor's details get the same checks as a lead typed into the panel; the reply lists what to fix.
+  const who = { name: _n, email: _e, phone: _p, organization: _o };
+  for (const k of Object.keys(who)) if (who[k] == null || who[k] === '') delete who[k];
+  assertValid(who, 'webForm');
+  const { name, email, phone, organization } = who;
+  const or = [email && { email: email.toLowerCase() }, phone && { phone }].filter(Boolean);
   // utm_campaign on the form post ties the lead to an ad campaign (see Ads > UTM builder).
   const ad = str(utmCampaign) ? await M.AdCampaign.findOne({ company: co._id, 'utm.campaign': utmCampaign }).select('_id') : null;
   let lead = await M.Lead.findOne({ company: co._id, $or: or });
   const isNew = !lead;
   if (isNew) {
     lead = await newLead(co._id, {
-      name: str(name), email: str(email), phone: str(phone), organization: str(organization),
+      name, email: email?.toLowerCase(), phone, organization,
       source: ad ? 'ads' : str(source, 40) || 'form', adCampaign: ad?._id,
-      customFields: { ...Object.fromEntries(Object.entries(extra).slice(0, 20)), ...(utmCampaign && { utm: { source: utmSource, medium: utmMedium, campaign: utmCampaign, content: utmContent } }) },
+      customFields: { ...Object.fromEntries(Object.entries(extra).slice(0, 20).map(([k, v]) => [String(k).slice(0, 60), extraValue(v)])), ...(str(utmCampaign) && { utm: { source: str(utmSource, 100), medium: str(utmMedium, 100), campaign: str(utmCampaign, 100), content: str(utmContent, 100) } }) },
     });
   }
   if (message) lead.notes.push({ text: str(message, 2000) }), await lead.save();
@@ -75,7 +82,8 @@ router.all('/justdial/:apiKey', express.urlencoded({ extended: false, limit: '10
 
   const leadId = pick('leadid', 'leadId', 'lead_id');
   const phone = contacts.normalize(pick('mobile', 'mobileno', 'mobile_no', 'phone', 'phone_no'));
-  const email = pick('email', 'emailid')?.toLowerCase();
+  // A malformed email from JustDial is dropped rather than refusing the enquiry (JustDial would keep retrying it).
+  const email = [pick('email', 'emailid')?.toLowerCase()].find((e) => e && Rules.isEmail(e));
   if (!phone && !email) throw new HttpError(400, 'mobile or email is required');
   if (leadId && (await M.Activity.exists({ company: co._id, type: 'justdial.enquiry', 'meta.leadId': leadId }))) return received();
 

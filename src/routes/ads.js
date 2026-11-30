@@ -9,8 +9,8 @@ const { z } = require('zod');
 const M = require('../models');
 const { crud } = require('../utils/crud');
 const { authorize } = require('../middleware/auth');
-const { validate } = require('../middleware/common');
-const { HttpError, parseCsv } = require('../utils/helpers');
+const { validate, zodMessage } = require('../middleware/common');
+const { HttpError, parseCsv, assertValid, pick } = require('../utils/helpers');
 const { notify, logActivity } = require('../services/events');
 const adsync = require('../services/adsync');
 const adai = require('../services/adai');
@@ -148,10 +148,11 @@ campaigns.router.post('/:id/approve', authorize('ads', 'u'), async (req, res) =>
 
 campaigns.router.post('/:id/reject', authorize('ads', 'u'), async (req, res) => {
   if (!isApprover(req)) throw new HttpError(403, 'Only a manager or admin can reject');
+  const { reason } = assertValid(pick(req.body || {}, ['reason']), 'reason');
   const c = await campaigns.find(req);
   if (c.status !== 'pending_approval') throw new HttpError(409, 'Campaign is not waiting for approval');
   c.status = 'draft';
-  c.approvalNote = `Rejected by ${req.user.name}: ${req.body.reason || 'no reason given'}`;
+  c.approvalNote = `Rejected by ${req.user.name}: ${reason || 'no reason given'}`;
   await c.save();
   await notify(req.companyId, c.owner, 'Campaign rejected', c.approvalNote, { kind: 'AdCampaign', id: c._id });
   res.json(c);
@@ -241,11 +242,13 @@ router.use('/creatives', creatives.finish());
 
 // ---------------- Performance data ----------------
 const metrics = express.Router();
-const num = z.coerce.number().min(0).default(0);
+// Same limits as the 'metric' spec in public/rules.js: counts are whole numbers, money is 0 or more.
+const amount = z.coerce.number().min(0).max(1e12).default(0);
+const count = z.coerce.number().int().min(0).max(1e12).default(0);
 const rowSchema = z.object({
   campaign: z.string().length(24), creative: z.string().length(24).nullish(), date: z.coerce.date(),
-  impressions: num, clicks: num, spend: num, leads: num, conversions: num, revenue: num,
-}).refine((r) => r.clicks <= r.impressions || r.impressions === 0, { message: 'clicks cannot exceed impressions' });
+  impressions: count, clicks: count, spend: amount, leads: count, conversions: count, revenue: amount,
+}).refine((r) => r.clicks <= r.impressions || r.impressions === 0, { message: 'Clicks cannot be more than impressions', path: ['clicks'] });
 
 async function upsertMetric(company, r) {
   if (!(await M.AdCampaign.exists({ _id: r.campaign, company }))) throw new Error('Campaign not found');
@@ -285,7 +288,7 @@ metrics.post('/import', express.text({ type: ['text/csv', 'text/plain'], limit: 
     const id = byKey.get(String(r.campaign || '').toLowerCase());
     if (!id) { errors.push({ row: i + 2, error: `Unknown campaign "${r.campaign}"` }); continue; }
     const parsed = rowSchema.safeParse({ ...r, campaign: String(id), creative: undefined });
-    if (!parsed.success) { errors.push({ row: i + 2, error: parsed.error.issues[0].message }); continue; }
+    if (!parsed.success) { errors.push({ row: i + 2, error: zodMessage(parsed.error.issues[0]) }); continue; }
     try { await upsertMetric(req.companyId, parsed.data); saved++; touched.add(String(id)); } catch (e) { errors.push({ row: i + 2, error: e.message }); }
   }
   await adsync.afterNewData(req.companyId, [...touched]);
@@ -459,6 +462,7 @@ router.post('/ai/copy', authorize('ads', 'r'), validate(z.object({
   // save the variants already shown instead of writing new ones
   variants: z.array(z.object({ angle: z.string().max(40).optional(), headline: z.string().min(1).max(80), body: z.string().min(1).max(500), cta: z.enum(adai.CTAS) })).max(6).optional(),
 })), async (req, res) => {
+  assertValid(req.body, 'adCopy');
   const out = req.body.save && req.body.variants?.length ? { variants: req.body.variants } : await adai.adCopy(req.body);
   if (req.body.save) {
     if (!req.body.campaignId) throw new HttpError(400, 'Choose a campaign to save the creatives to');
