@@ -44,6 +44,7 @@ const ICONS = {
   errors: '<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
   audit: '<path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/>',
   company: '<circle cx="12" cy="12" r="3"/><path d="M12 1v4M12 19v4M4.2 4.2l2.8 2.8M17 17l2.8 2.8M1 12h4M19 12h4M4.2 19.8L7 17M17 7l2.8-2.8"/>',
+  webhooks: '<path d="M18 16.98h-5.99c-1.1 0-1.95.94-2.48 1.9A4 4 0 0 1 2 17c.01-.7.2-1.4.57-2"/><path d="m6 17 3.13-5.78c.53-.97.1-2.18-.5-3.1a4 4 0 1 1 6.89-4.06"/><path d="m12 6 3.13 5.73C15.66 12.7 16.9 13 18 13a4 4 0 0 1 0 8"/>',
   notifications: '<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>',
   adsdash: '<path d="M3 11l18-5v12L3 14v-3z"/><path d="M11.6 16.8a3 3 0 1 1-5.8-1.6"/>',
   adcampaigns: '<polyline points="23 6 13.5 15.5 8.5 10.5 1 18"/><polyline points="17 6 23 6 23 12"/>',
@@ -784,6 +785,170 @@ MODULES.company = { title: 'Company Settings', render: async (root) => {
       can('company', 'u') && h('button', { class: 'btn', onclick: guard(async () => { await api('/company', { method: 'PATCH', body: { name: name.value } }); toast('Saved'); }) }, 'Save'))));
 } };
 
+// ================= Webhooks (admins) =================
+// Outbound: CRM events POSTed to the company's URLs (src/services/webhooks.js). Event labels are the workflow builder's.
+const WH = '/webhook-subscriptions';
+const EVENT_GROUPS = [['Leads, deals & payments', /^(lead|deal|payment)\./], ['Customers & follow-ups', /^(customer|followup)\./],
+  ['Messages, calls & forms', /^(whatsapp|sms|email|message|conversation|call|form|website|justdial)\./], ['Advertising', /^ad\./], ['Other', /./]];
+const copyField = (label, value) => h('div', { class: 'copy' }, h('small', {}, label), h('code', {}, value),
+  h('button', { class: 'btn sm sec', onclick: () => navigator.clipboard?.writeText(value).then(() => toast('Copied')) }, 'Copy'));
+const hookName = (w) => w.name || (() => { try { return new URL(w.url).host; } catch { return w.url; } })();
+const VERIFY_NODE = `const crypto = require('crypto');
+// Express: keep the raw body -> app.use(express.json({ verify: (req, _res, buf) => { req.rawBody = buf; } }))
+function fromCrm(req, secret) {
+  const got = Buffer.from(req.get('X-CRM-Signature') || '', 'hex');
+  const want = crypto.createHmac('sha256', secret).update(req.rawBody).digest();
+  return got.length === want.length && crypto.timingSafeEqual(got, want);
+}`;
+const VERIFY_PHP = `$body = file_get_contents('php://input');
+$ok = hash_equals(hash_hmac('sha256', $body, $secret), $_SERVER['HTTP_X_CRM_SIGNATURE'] ?? '');
+$event = json_decode($body, true); // ['id', 'event', 'at', 'company', 'data']`;
+
+function eventPicker(events, selected) {
+  const all = h('input', { type: 'checkbox', style: 'width:auto', checked: selected.includes('*') });
+  const boxes = events.map((e) => h('input', { type: 'checkbox', style: 'width:auto', value: e, checked: selected.includes('*') || selected.includes(e) }));
+  const sync = () => boxes.forEach((b) => { b.disabled = all.checked; if (all.checked) b.checked = true; });
+  all.addEventListener('change', sync);
+  sync();
+  const seen = new Set();
+  const groups = EVENT_GROUPS.map(([label, re]) => [label, events.flatMap((e, i) => (!seen.has(e) && re.test(e) ? (seen.add(e), [i]) : []))]).filter(([, ix]) => ix.length);
+  const node = h('div', { class: 'evpick' },
+    h('label', { class: 'evall' }, all, h('span', {}, h('b', {}, 'All events'), h('small', { class: 'muted' }, ' · including events added in later updates'))),
+    groups.map(([label, ix]) => h('fieldset', { class: 'evgrp' }, h('legend', {}, label),
+      ix.map((i) => h('label', {}, boxes[i], h('span', {}, EVENT_LABEL[events[i]] || events[i]), h('code', {}, events[i]))))));
+  node.value = () => (all.checked ? ['*'] : boxes.filter((b) => b.checked).map((b) => b.value));
+  return node;
+}
+
+async function secretModal(w, title, secret) {
+  if (secret === undefined) secret = (await api(`${WH}/${w._id}/reveal-secret`, { method: 'POST', noOffline: true })).secret;
+  modal(title, h('div', {},
+    secret ? [h('p', { class: 'muted' }, 'Every request carries an X-CRM-Signature header: the hex HMAC-SHA256 of the raw request body, keyed with this secret. Check it before trusting a request.'),
+      copyField('Signing secret', secret),
+      h('h4', { class: 'errh' }, 'Check the signature in Node.js'), h('pre', {}, VERIFY_NODE),
+      h('h4', { class: 'errh' }, 'or in PHP'), h('pre', {}, VERIFY_PHP)]
+      : h('div', { class: 'warnbar' }, 'This webhook has no signing secret, so its requests are not signed. Use "New secret" to create one.')),
+  [can('webhooks', 'u') && { label: 'New secret', cls: 'sec', run: async () => {
+    if (secret && !confirm('Replace the signing secret? Requests are signed with the new one straight away, so update your receiver too.')) return false;
+    const r = await api(`${WH}/${w._id}/rotate-secret`, { method: 'POST', noOffline: true });
+    secretModal(w, 'New signing secret', r.secret);
+  } }].filter(Boolean), true);
+}
+
+function webhookEditor(meta, row, reload) {
+  const f = form([
+    { k: 'name', label: 'Name (e.g. "Zapier: new leads")' },
+    { k: 'url', req: true, label: 'Endpoint URL (receives a POST for every chosen event)' },
+    ...(row ? [] : [{ k: 'secret', label: 'Signing secret (optional, 16+ characters; leave blank to generate one)' }]),
+    { k: 'active', type: 'checkbox', label: 'Active (untick to pause deliveries)' },
+  ], row || { active: true, events: ['lead.created'] }, 'webhook');
+  const picker = eventPicker(meta.events, row?.events || ['lead.created']);
+  modal(row ? 'Edit webhook' : 'New webhook', h('div', {}, f, h('label', {}, 'Events to send *'), picker), [{ label: 'Save', run: async () => {
+    const body = { ...f.values(), events: picker.value() };
+    if (!body.events.length) throw new Error('Choose at least one event');
+    let saved;
+    try { saved = await api(row ? `${WH}/${row._id}` : WH, { method: row ? 'PATCH' : 'POST', body, noOffline: true }); }
+    catch (e) { if (e.details?.fields) f.showErrors(e.details.fields); throw e; }
+    toast('Saved'); reload();
+    if (!row) secretModal(saved, 'Webhook created: its signing secret');
+  } }], true);
+}
+
+function deliveryResult(d) {
+  const ok = d.status === 'success';
+  let sent; try { sent = JSON.parse(d.body); } catch { sent = d.body; }
+  modal(ok ? 'Delivered' : 'Delivery failed', h('div', {},
+    h('div', { class: ok ? 'okbox' : 'warnbar', style: 'margin:0 0 12px' }, ok ? `Your endpoint answered HTTP ${d.responseStatus} in ${d.durationMs} ms.` : d.error),
+    d.response && [h('h4', { class: 'errh' }, `Response${d.responseStatus ? ' (HTTP ' + d.responseStatus + ')' : ''}`), h('pre', {}, d.response)],
+    sent && [h('h4', { class: 'errh' }, 'Request body'), jsonBlock(sent)]), [], true);
+}
+
+async function deliveryDetails(w, id, reload) {
+  const d = await api(`${WH}/${w._id}/deliveries/${id}`);
+  let sent; try { sent = JSON.parse(d.body); } catch { sent = d.body; }
+  const kv = (k, v) => v != null && v !== '' && [h('span', { class: 'muted' }, k), h('span', {}, v)];
+  modal(`${d.event} · ${d.status}`, h('div', {},
+    h('div', { class: 'errkv' },
+      kv('Delivery', d._id), kv('Event id', d.eventId), kv('Kind', d.kind === 'event' ? null : d.kind), kv('Created', fmtDate(d.createdAt)),
+      kv('Attempts', `${d.attempts}${d.kind === 'event' ? ' of ' + (w.maxAttempts || 6) : ''}${d.lastAttemptAt ? ' · last ' + fmtDate(d.lastAttemptAt) : ''}`),
+      kv('Next retry', d.nextAttemptAt && d.status === 'pending' ? fmtDate(d.nextAttemptAt) : null),
+      kv('HTTP status', d.responseStatus), kv('Duration', d.durationMs != null ? d.durationMs + ' ms' : null), kv('Error', d.error)),
+    h('h4', { class: 'errh' }, 'Request body'), jsonBlock(sent),
+    d.response && [h('h4', { class: 'errh' }, 'Response'), h('pre', {}, d.response)]),
+  [can('webhooks', 'u') && { label: 'Resend', run: async () => { deliveryResult(await api(`${WH}/${w._id}/deliveries/${id}/redeliver`, { method: 'POST', noOffline: true })); reload(); } }].filter(Boolean), true);
+}
+
+function deliveriesModal(w, meta) {
+  const st = { page: 1, status: '' };
+  const holder = h('div', {});
+  const load = guard(async () => {
+    const qs = new URLSearchParams({ page: st.page });
+    if (st.status) qs.set('status', st.status);
+    const r = await api(`${WH}/${w._id}/deliveries?${qs}`);
+    const tbl = h('table', {}, h('thead', {}, h('tr', {}, ['When', 'Event', 'Result', 'HTTP', 'Time', 'Tries', ''].map((t) => h('th', {}, t)))),
+      h('tbody', {}, r.data.map((d) => h('tr', { style: 'cursor:pointer', onclick: guard(() => deliveryDetails({ ...w, maxAttempts: meta.maxAttempts }, d._id, load)) },
+        h('td', {}, fmtDate(d.createdAt)), h('td', {}, h('code', {}, d.event)),
+        h('td', { style: 'white-space:nowrap' }, pill(d.status), d.kind !== 'event' && [' ', pill(d.kind)], d.status === 'pending' && d.nextAttemptAt && h('small', { class: 'muted' }, ` retry ${fmtTime(d.nextAttemptAt)}`)),
+        h('td', {}, d.responseStatus ?? '—'), h('td', { style: 'white-space:nowrap' }, d.durationMs != null ? d.durationMs + ' ms' : '—'), h('td', {}, d.attempts),
+        h('td', { class: 'acts-cell' }, h('button', { class: 'btn sm sec' }, 'Details'))))));
+    setKids(holder, h('div', { class: 'tw' }, r.data.length ? tbl : h('div', { class: 'empty' }, icon('inbox'), h('div', {}, st.status ? 'No deliveries with this result.' : 'Nothing sent yet. Use "Send test" or wait for an event.'))),
+      r.pages > 1 && h('div', { class: 'pager' }, h('span', { class: 'muted' }, `Page ${r.page} of ${r.pages} · ${r.total} deliveries`),
+        h('div', {}, h('button', { class: 'btn sec sm', disabled: st.page <= 1, onclick: () => { st.page--; load(); } }, '‹ Prev'),
+          h('button', { class: 'btn sec sm', disabled: st.page >= r.pages, onclick: () => { st.page++; load(); } }, 'Next ›'))));
+  });
+  const retries = meta.retryMinutes.map((m) => (m < 60 ? `${m} min` : `${m / 60} h`)).join(', ');
+  modal('Deliveries: ' + hookName(w), h('div', {},
+    h('p', { class: 'muted' }, `Kept 30 days. A delivery succeeds when your endpoint answers 2xx within ${meta.timeoutSeconds} s; otherwise it is retried after ${retries}, then given up.`),
+    h('div', { class: 'bar' }, h('select', { onchange: (e) => { st.status = e.target.value; st.page = 1; load(); } },
+      [['', 'All results'], ['success', 'Delivered'], ['pending', 'Retrying'], ['failed', 'Failed']].map(([v, l]) => h('option', { value: v }, l))),
+    h('div', { class: 'grow' }), h('button', { class: 'btn sec', onclick: () => load() }, 'Refresh')),
+    holder), [], true);
+  load();
+}
+
+MODULES.webhooks = { title: 'Webhooks', render: async (root) => {
+  const meta = await api(WH + '/meta');
+  const holder = h('div', {});
+  const apiBase = DESK.apiBase || location.origin;
+  root.append(
+    h('div', { class: 'infobar' }, 'Send CRM events to your own system, Zapier, Make or n8n the moment they happen. Each event is a JSON POST signed with the webhook\'s secret; failed deliveries are retried for about 10 hours.'),
+    h('div', { class: 'bar' }, h('div', { class: 'grow' }), can('webhooks', 'c') && h('button', { class: 'btn', onclick: () => webhookEditor(meta, null, load) }, icon('plus'), 'New webhook')),
+    holder,
+    h('div', { class: 'card' }, h('div', { class: 'hd' }, h('h3', {}, 'What your endpoint receives')),
+      h('p', { class: 'muted' }, 'Headers: X-CRM-Event (event name), X-CRM-Delivery (delivery id), X-CRM-Signature (see "Secret"). The "id" stays the same when a delivery is retried or resent, so skip ids you have already handled. data.record is the lead, customer, deal or task as saved. Answer with any 2xx status.'),
+      h('pre', {}, JSON.stringify({ id: '6f1c…', event: 'lead.created', at: new Date().toISOString(), company: '665f…', data: { entity: { kind: 'Lead', id: '6660…' }, record: { _id: '6660…', name: 'Asha Rao', email: 'asha@example.com', phone: '+919800000000', status: 'new', source: 'website', score: 40 } } }, null, 2))));
+  // Inbound URLs carry the company API key, which only admins can read.
+  if (isAdmin()) {
+    api('/company').then((co) => co.apiKey && root.append(h('div', { class: 'card' }, h('div', { class: 'hd' }, h('h3', {}, 'Incoming webhooks')),
+      h('p', { class: 'muted' }, 'URLs other systems call to send data into this CRM. They contain the company API key; rotating it in Company Settings changes them. SMS, WhatsApp and voice provider URLs are on the Channel Providers page.'),
+      copyField('Web form → new lead (POST JSON: name, email, phone, utm_campaign…)', `${apiBase}/api/webhooks/form/${co.apiKey}`),
+      copyField('JustDial lead push', `${apiBase}/api/webhooks/justdial/${co.apiKey}`),
+      copyField('Website activity of a known lead (POST JSON: email, event, page)', `${apiBase}/api/webhooks/activity/${co.apiKey}`)))).catch(() => {});
+  }
+
+  const lastCell = (w) => (w.lastDeliveryAt ? [pill(w.lastStatus), ' ', h('small', { class: 'muted' }, `${w.lastResponseStatus ? 'HTTP ' + w.lastResponseStatus + ' · ' : ''}${fmtDate(w.lastDeliveryAt)}`),
+    w.lastStatus === 'failed' && w.lastError && h('div', { class: 'muted', style: 'font-size:12px;max-width:280px;overflow-wrap:anywhere' }, w.lastError)] : h('span', { class: 'muted' }, 'never'));
+  const eventsCell = (w) => (w.events.includes('*') ? 'All events' : h('span', { title: w.events.map((e) => EVENT_LABEL[e] || e).join('\n') },
+    w.events.length === 1 ? EVENT_LABEL[w.events[0]] || w.events[0] : `${w.events.length} events`));
+
+  const load = guard(async () => {
+    const r = await api(WH + '?limit=100&sort=createdAt');
+    const tbl = h('table', {}, h('thead', {}, h('tr', {}, ['Webhook', 'Events', 'Status', 'Last delivery', ''].map((t) => h('th', {}, t)))),
+      h('tbody', {}, r.data.map((w) => h('tr', {},
+        h('td', {}, h('b', {}, hookName(w)), h('div', { class: 'muted', style: 'font-size:12px;overflow-wrap:anywhere' }, w.url)),
+        h('td', {}, eventsCell(w)), h('td', {}, pill(w.active ? 'active' : 'paused')), h('td', {}, lastCell(w)),
+        h('td', { class: 'acts-cell' },
+          can('webhooks', 'u') && h('button', { class: 'btn sm sec', onclick: guard(async (ev) => { ev.target.disabled = true; try { deliveryResult(await api(`${WH}/${w._id}/test`, { method: 'POST', noOffline: true })); load(); } finally { ev.target.disabled = false; } }) }, 'Send test'),
+          h('button', { class: 'btn sm sec', onclick: () => deliveriesModal(w, meta) }, 'Deliveries'),
+          can('webhooks', 'u') && h('button', { class: 'btn sm sec', onclick: guard(() => secretModal(w, 'Signing secret: ' + hookName(w))) }, 'Secret'),
+          can('webhooks', 'u') && h('button', { class: 'btn sm sec', onclick: () => webhookEditor(meta, w, load) }, 'Edit'),
+          can('webhooks', 'd') && h('button', { class: 'btn sm bad', onclick: guard(async () => { if (!confirm(`Delete the webhook "${hookName(w)}" and its delivery history?`)) return; await api(`${WH}/${w._id}`, { method: 'DELETE', noOffline: true }); toast('Deleted'); load(); }) }, 'Delete'))))));
+    setKids(holder, h('div', { class: 'card flush' }, h('div', { class: 'tw' }, r.data.length ? tbl
+      : h('div', { class: 'empty' }, icon('webhooks'), h('div', {}, 'No webhooks yet. Add one to push new leads, deal changes, payments and more to another app.')))));
+  });
+  load();
+} };
+
 MODULES.dashboard = { title: 'Dashboard', render: async (root) => {
   const [d, rev, fun] = await Promise.all([
     api('/reports/dashboard'),
@@ -1410,7 +1575,7 @@ const ADS = ['adsdash', 'adcampaigns', 'adcreatives', 'admetrics', 'adaccounts',
 const HRP = ['hrdash', 'hremp', 'hrattend', 'hrleave', 'hrholidays', 'hrpayroll', 'hrsettings'];
 // Communication Hub pages live in hub.js.
 const HUB = ['commdash', 'inbox', 'bulksms', 'bulkwa', 'ivrcalls', 'ivrflows', 'calllogs', 'aibot', 'intentmap', 'providers', 'dnd'];
-const ALL = ['dashboard', 'leads', 'customers', 'deals', 'tasks', 'communications', 'templates', 'campaigns', 'workflows', 'reports', 'ai', 'pipelines', 'users', 'audit', 'errors', 'company', ...HUB, ...ADS, ...HRP, 'myspace', 'notifications'];
+const ALL = ['dashboard', 'leads', 'customers', 'deals', 'tasks', 'communications', 'templates', 'campaigns', 'workflows', 'reports', 'ai', 'pipelines', 'users', 'audit', 'errors', 'company', 'webhooks', ...HUB, ...ADS, ...HRP, 'myspace', 'notifications'];
 const MENU = {
   ads_manager: [...ADS, 'myspace', 'notifications'],
   hr_manager: [...HRP, 'myspace', 'notifications'],
@@ -1433,7 +1598,7 @@ function applyBranding(color) {
   if (/^#[0-9a-f]{6}$/i.test(color || '')) document.documentElement.style.setProperty('--brand', color);
   else document.documentElement.style.removeProperty('--brand');
 }
-const GROUPS = [['Overview', ['dashboard']], ['Sales', ['leads', 'customers', 'deals', 'tasks']], ['Engage', ['communications', 'templates', 'campaigns', 'workflows']], ['Insights', ['reports', 'ai']], ['Communication Hub', HUB], ['Advertising', ADS], ['People & Payroll', HRP], ['Me', ['myspace']], ['Admin', ['pipelines', 'users', 'audit', 'errors', 'company']], ['', ['notifications']]];
+const GROUPS = [['Overview', ['dashboard']], ['Sales', ['leads', 'customers', 'deals', 'tasks']], ['Engage', ['communications', 'templates', 'campaigns', 'workflows']], ['Insights', ['reports', 'ai']], ['Communication Hub', HUB], ['Advertising', ADS], ['People & Payroll', HRP], ['Me', ['myspace']], ['Admin', ['pipelines', 'users', 'audit', 'errors', 'company', 'webhooks']], ['', ['notifications']]];
 const SUBS = {
   dashboard: 'Your business at a glance', leads: 'Capture, score and move prospects through the pipeline', customers: 'Profiles, purchases and relationship health',
   deals: 'Track opportunities and revenue', tasks: 'Follow-ups, reminders and to-dos', communications: 'Every call, email and message in one place',
@@ -1450,7 +1615,7 @@ const SUBS = {
   bulksms: 'Send SMS to CRM segments or uploaded lists', bulkwa: 'WhatsApp broadcasts with templates and media', ivrcalls: 'Automated voice call campaigns driven by IVR flows',
   ivrflows: 'Design menus, AI voice agents, transfers and voicemail', calllogs: 'Every IVR call with transcript, intent and AI summary',
   aibot: 'What the AI assistant knows and when it hands over', intentmap: 'What happens in the CRM when the AI detects an intent',
-  providers: 'Connect email SMTP, SMS, WhatsApp and voice providers', dnd: 'Numbers that must never be messaged or called', adutm: 'Tracking links and landing-page form setup', company: 'Workspace settings and integrations', notifications: 'Alerts and assignments',
+  providers: 'Connect email SMTP, SMS, WhatsApp and voice providers', dnd: 'Numbers that must never be messaged or called', adutm: 'Tracking links and landing-page form setup', company: 'Workspace settings and integrations', webhooks: 'Push CRM events to other apps the moment they happen', notifications: 'Alerts and assignments',
 };
 
 // ---------- auth screen & shell ----------

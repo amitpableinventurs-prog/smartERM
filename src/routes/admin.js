@@ -7,8 +7,10 @@ const { crud, clean, escapeRe } = require('../utils/crud');
 const errorlog = require('../services/errorlog');
 const { authorize } = require('../middleware/auth');
 const { validate, audit } = require('../middleware/common');
-const { HttpError } = require('../utils/helpers');
+const { HttpError, pick } = require('../utils/helpers');
 const tenants = require('../services/tenants');
+const webhookSvc = require('../services/webhooks');
+const automation = require('../services/automation');
 
 // ---- Users ----
 const users = express.Router();
@@ -102,14 +104,75 @@ const pipelines = crud({
   },
 }).finish();
 
-const webhooks = crud({
-  Model: M.Webhook, resource: 'webhooks', scope: false,
+// Outbound webhooks (Admin > Webhooks). Delivery, signing and retries: services/webhooks.js.
+const fieldError = (path, message) => new HttpError(400, message, { fields: [{ path, message }] });
+function webhookData(body, isNew) {
+  const d = pick(body, ['name', 'url', 'events', 'active', 'secret']);
+  if (d.url !== undefined) {
+    const p = webhookSvc.urlProblem(d.url);
+    if (p) throw fieldError('url', p);
+  }
+  if (isNew || d.events !== undefined) {
+    const list = [...new Set([].concat(d.events ?? []).map(String))];
+    if (!list.length) throw fieldError('events', 'Choose at least one event');
+    const unknown = list.filter((e) => e !== '*' && !automation.EVENTS.includes(e));
+    if (unknown.length) throw fieldError('events', `Unknown event: ${unknown.join(', ')}`);
+    d.events = list.includes('*') ? ['*'] : list;
+  }
+  if (d.secret) d.secret = webhookSvc.sealSecret(d.secret);
+  else if (isNew) d.secret = webhookSvc.sealSecret(webhookSvc.newSecret());
+  else delete d.secret; // a blank secret on edit keeps the current one
+  return d;
+}
+const wh = crud({
+  Model: M.Webhook, resource: 'webhooks', scope: false, spec: 'webhook',
   hooks: {
-    beforeCreate(req, d) {
-      try { if (!/^https?:$/.test(new URL(d.url).protocol)) throw 0; } catch { throw new HttpError(400, 'url must be http(s)'); }
-    },
+    beforeCreate: (req, d) => webhookData(d, true),
+    beforeUpdate: (req, doc, d) => webhookData(d, false),
+    beforeDelete: (req, doc) => M.WebhookDelivery.deleteMany({ company: req.companyId, webhook: doc._id }),
   },
-}).finish();
+});
+async function hookFor(req, withSecret) {
+  const q = M.Webhook.findOne({ _id: req.params.id, company: req.companyId });
+  const doc = await (withSecret ? q.select('+secret') : q);
+  if (!doc) throw new HttpError(404, 'Webhook not found');
+  return doc;
+}
+wh.router.get('/meta', authorize('webhooks', 'r'), (_req, res) => res.json({
+  events: automation.EVENTS, testEvent: webhookSvc.TEST_EVENT, retryMinutes: webhookSvc.RETRY_MINUTES,
+  maxAttempts: webhookSvc.MAX_ATTEMPTS, timeoutSeconds: webhookSvc.TIMEOUT_MS / 1000,
+}));
+wh.router.post('/:id/test', authorize('webhooks', 'u'), async (req, res) => res.json(await webhookSvc.sendTest(await hookFor(req, true))));
+// POST so that revealing a secret is in the audit log.
+wh.router.post('/:id/reveal-secret', authorize('webhooks', 'u'), async (req, res) => res.json({ secret: webhookSvc.readSecret((await hookFor(req, true)).secret) }));
+wh.router.post('/:id/rotate-secret', authorize('webhooks', 'u'), async (req, res) => {
+  const hook = await hookFor(req);
+  const secret = webhookSvc.newSecret();
+  await M.Webhook.updateOne({ _id: hook._id }, { secret: webhookSvc.sealSecret(secret) });
+  res.json({ secret });
+});
+wh.router.get('/:id/deliveries', authorize('webhooks', 'r'), async (req, res) => {
+  const hook = await hookFor(req);
+  const page = Math.max(1, +req.query.page || 1);
+  const f = { company: req.companyId, webhook: hook._id };
+  if (['pending', 'success', 'failed'].includes(req.query.status)) f.status = req.query.status;
+  const [data, total] = await Promise.all([
+    M.WebhookDelivery.find(f).select('-body -response').sort('-createdAt').skip((page - 1) * 25).limit(25),
+    M.WebhookDelivery.countDocuments(f),
+  ]);
+  res.json({ data, page, total, pages: Math.ceil(total / 25) });
+});
+async function deliveryFor(req) {
+  const d = await M.WebhookDelivery.findOne({ _id: req.params.did, webhook: req.params.id, company: req.companyId });
+  if (!d) throw new HttpError(404, 'Delivery not found');
+  return d;
+}
+wh.router.get('/:id/deliveries/:did', authorize('webhooks', 'r'), async (req, res) => res.json(await deliveryFor(req)));
+wh.router.post('/:id/deliveries/:did/redeliver', authorize('webhooks', 'u'), async (req, res) => {
+  const [hook, d] = await Promise.all([hookFor(req, true), deliveryFor(req)]);
+  res.json(await webhookSvc.redeliver(hook, d));
+});
+const webhooks = wh.finish();
 
 // ---- Audit log & notifications ----
 const auditRouter = express.Router();

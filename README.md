@@ -91,7 +91,7 @@ For HTTPS on these domains, put Caddy in front of the server using `deploy/Caddy
 | AI | `POST /api/ai/generate` `suggest-reply` `sentiment` `summarize` `search`; `GET /next-best-action/:leadId` `forecast` `churn` `status` |
 | Reports | `GET /api/reports/dashboard` `leads-by-source` `funnel` `revenue` `conversion` `team` `campaigns` `automation` |
 | Import/export | `POST /api/data/import/leads` (CSV body); `GET /api/data/export/leads\|customers` |
-| Admin | `/api/users`, `/api/company` (+`rotate-api-key`), `/api/audit-logs`, `/api/notifications`, `/api/webhook-subscriptions` (outbound, HMAC-signed) |
+| Admin | `/api/users`, `/api/company` (+`rotate-api-key`), `/api/audit-logs`, `/api/notifications`, `/api/webhook-subscriptions` (outbound, HMAC-signed; `/meta`, `/:id/test`, `/:id/deliveries`, `/:id/deliveries/:did/redeliver`, `/:id/reveal-secret`, `/:id/rotate-secret`) |
 | Error log | `GET /api/error-logs` (`?q=` message, URL or Ref; `source`, `status=5xx\|424`, `resolved=true\|all`), `GET /:id`, `POST /:id/resolve`, `DELETE /` (clears resolved); `POST /api/client-errors` (panels report browser-side failures) |
 | Communication Hub | `/api/hub/*`: `overview`, `providers`, `bot` (+ `bot/test`), `broadcasts` (+ `recipients/csv` `recipients/crm` `launch` `pause` `resume` `cancel` `report`), `conversations` (+ `reply` `takeover` `release` `assign` `close` `suggest`), `ivr/flows`, `ivr/calls`, `ivr/call`, `ivr/simulate`, `optouts` |
 | Provider webhooks | `/api/webhooks/comm/:token/sms` `whatsapp` `status` `voice` `voice/step` `voice/status` (full URLs on the Providers page) |
@@ -131,6 +131,17 @@ Admin › Error Log (super admins and admins) lists what failed, with what is ne
 - Each entry has the Ref (request id), user, URL, query, request body with passwords and tokens masked, IP, browser and stack trace. Failed requests return `requestId` and the panels show it as "Ref" in the error message, so a user can quote it and an admin can search for it.
 - The same error again within 10 minutes increases the count on one row. Entries are deleted 30 days after they last happened.
 - Errors that belong to no company (a scheduler job failing for everyone) are stored without a company and are not shown to any company's admins.
+
+## Webhooks
+
+Admin › Webhooks sends CRM events to other systems (your own server, Zapier, Make, n8n) as they happen. Each webhook has a URL, the events it wants (any of the automation events, or all of them), and a signing secret.
+
+- Each event is a `POST` with JSON `{ id, event, at, company, data }`. `data` holds the event's fields and, for leads, customers, deals, tasks and ad campaigns/accounts, `data.record`: the record as saved.
+- Headers: `X-CRM-Event`, `X-CRM-Delivery`, and `X-CRM-Signature`: the hex HMAC-SHA256 of the raw body, keyed with the webhook's secret. Secrets are generated when the webhook is created (or set by you), stored encrypted, and shown only through "Secret" (an audited `POST`).
+- A delivery succeeds on any 2xx within 10 seconds. Otherwise the scheduler retries it 1 min, 5 min, 30 min, 2 h and 8 h later, then gives up and records it in the Error Log. Retries send the same body, so the `id` can be used to drop duplicates.
+- "Send test" posts a `webhook.test` event and shows the reply. "Deliveries" lists every attempt for 30 days with the request, the reply and a "Resend" button.
+- URLs that point to private, loopback or link-local addresses are refused, both when saved and when the name is resolved at send time. Set `WEBHOOK_ALLOW_PRIVATE=true` only on a single-company server that must reach an internal receiver.
+- The same page lists the incoming URLs (web form, JustDial, website activity) that carry the company API key.
 
 ## Notes
 

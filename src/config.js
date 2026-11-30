@@ -49,6 +49,9 @@ module.exports = {
   // configuration that issues system-user tokens, which never expire; without it tokens last 60 days.
   metaApp: { appId: env.META_APP_ID, appSecret: env.META_APP_SECRET, loginConfigId: env.META_LOGIN_CONFIG_ID },
   webhookSecret: env.WEBHOOK_SECRET || 'dev-webhook-secret',
+  // Outbound webhooks (Admin > Webhooks) may POST to private / localhost addresses. Off by default: on a shared
+  // server it would let a client's admin reach internal services.
+  webhookAllowPrivate: env.WEBHOOK_ALLOW_PRIVATE === 'true',
   // Public base URL of this server (https://crm.example.com). Needed for outbound IVR calls and delivery callbacks.
   publicUrl: (env.PUBLIC_URL || '').replace(/\/+$/, ''),
   // Encrypts channel-provider credentials at rest. Falls back to a key derived from JWT_ACCESS_SECRET.

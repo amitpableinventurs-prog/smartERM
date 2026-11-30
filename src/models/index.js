@@ -319,12 +319,43 @@ const Notification = make('Notification', {
   link: { kind: String, id: ObjectId },
 });
 
+// Outbound webhook subscription (Admin > Webhooks, services/webhooks.js). events: names from automation.EVENTS, or '*'.
 const Webhook = make('Webhook', {
   ...scoped,
+  name: String,
   url: { type: String, required: true },
   events: [String],
-  secret: String,
+  secret: { type: String, select: false }, // HMAC signing secret, AES-GCM sealed; read it with GET /:id/secret
   active: { type: Boolean, default: true },
+  lastDeliveryAt: Date,
+  lastStatus: { type: String, enum: ['success', 'failed'] },
+  lastResponseStatus: Number,
+  lastError: String,
+}, (s) => {
+  s.set('toJSON', { transform: (_doc, ret) => { delete ret.secret; return ret; } });
+});
+
+// One POST of one event to one webhook, kept 30 days. body is the exact JSON sent and signed, so retries and
+// redeliveries send the same bytes. Failed event deliveries are retried by the scheduler (services/webhooks.js).
+const WebhookDelivery = make('WebhookDelivery', {
+  ...scoped,
+  webhook: { type: ObjectId, ref: 'Webhook', required: true },
+  event: String,
+  eventId: String, // the payload's "id": the same on every retry and redelivery, so receivers can drop duplicates
+  kind: { type: String, enum: ['event', 'test', 'redelivery'], default: 'event' }, // test and redelivery: one try, no retries
+  body: String,
+  status: { type: String, enum: ['pending', 'success', 'failed'], default: 'pending' },
+  attempts: { type: Number, default: 0 },
+  nextAttemptAt: Date,
+  lastAttemptAt: Date,
+  responseStatus: Number,
+  response: String, // the start of the receiver's reply
+  error: String,
+  durationMs: Number,
+}, (s) => {
+  s.index({ webhook: 1, createdAt: -1 });
+  s.index({ status: 1, nextAttemptAt: 1 });
+  s.index({ createdAt: 1 }, { expireAfterSeconds: 30 * 86400 });
 });
 
 const AdAccount = make('AdAccount', {
@@ -662,5 +693,5 @@ module.exports = {
   AdAccount, AdCampaign, AdCreative, AdMetric, AdRecommendation,
   ROLES, LEAD_STAGES, CHANNELS,
   Company, Owner, Device, User, Pipeline, Lead, Customer, Deal, Task, Communication, Template,
-  Campaign, CampaignEnrollment, Workflow, WorkflowRun, Activity, AuditLog, ErrorLog, Notification, Webhook,
+  Campaign, CampaignEnrollment, Workflow, WorkflowRun, Activity, AuditLog, ErrorLog, Notification, Webhook, WebhookDelivery,
 };

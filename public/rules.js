@@ -228,6 +228,11 @@
       $cross: (pick) => [...order(pick, 'birthday', 'joinDate', 'birthday', 'Birthday must be before the joining date'), ...order(pick, 'joinDate', 'exitDate', 'exitDate', 'Exit date must be after the joining date')],
     },
     holiday: { name: title('Name', 80), date: { t: 'date', req: true, label: 'Date' } },
+    // events are checked against the event list by the API (src/routes/admin.js).
+    webhook: {
+      name: title('Name', 80, false), url: { t: 'url', req: true, label: 'URL', maxLen: 2000 },
+      secret: { t: 'text', minLen: 16, maxLen: 200, label: 'Signing secret' },
+    },
     pipeline: {
       name: title('Name', 60), stages: { t: 'tags', req: true, item: 'title', minItems: 1, maxItems: 20, maxLen: 40, label: 'Stages' },
       $cross(pick) {

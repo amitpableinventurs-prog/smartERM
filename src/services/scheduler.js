@@ -4,6 +4,7 @@ const campaigns = require('./campaigns');
 const bulk = require('./bulk');
 const ai = require('./ai');
 const adsync = require('./adsync');
+const webhooks = require('./webhooks');
 const { emit, notify, logActivity } = require('./events');
 const errorlog = require('./errorlog');
 
@@ -57,7 +58,7 @@ async function dateEvents() {
 }
 
 async function tick() {
-  for (const job of [automation.resumeDue, campaigns.processDue, bulk.processDue, overdueAndReminders, inactiveCustomers, dateEvents, adsync.processDue]) {
+  for (const job of [automation.resumeDue, campaigns.processDue, bulk.processDue, overdueAndReminders, inactiveCustomers, dateEvents, adsync.processDue, webhooks.processDue]) {
     try { await job(); } catch (e) { console.error(`[scheduler:${job.name}]`, e.message); errorlog.background('scheduler', `scheduler: ${job.name}`, e); }
   }
 }

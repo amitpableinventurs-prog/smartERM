@@ -1204,6 +1204,173 @@ async function waitFor(fn, ms = 8000) {
     assert.equal((await call('GET', `/api/error-logs/${c._id}`, null, eva)).status, 404);
   });
 
+  await test('webhooks: signed deliveries with the record, retries, test, resend, secrets, private URLs refused', async () => {
+    const http = require('http');
+    const crypto = require('crypto');
+    const dns = require('dns');
+    const M = require('../src/models');
+    const config = require('../src/config');
+    const webhooks = require('../src/services/webhooks');
+    const { emit } = require('../src/services/events');
+    const W = '/api/webhook-subscriptions';
+    const hana = (await call('POST', '/api/auth/register', { companyName: 'Hookco', name: 'Hana', email: 'hana@hook.test', password: 'password123' })).body.accessToken;
+    const got = []; let reply = 200;
+    const rcv = http.createServer((req, res) => {
+      let b = '';
+      req.on('data', (x) => { b += x; });
+      req.on('end', () => { got.push({ headers: req.headers, body: b }); res.writeHead(reply, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: reply < 300 })); });
+    }).listen(0);
+    const port = rcv.address().port, url = `http://127.0.0.1:${port}/crm-hook`;
+    const sig = (secret, body) => crypto.createHmac('sha256', secret).update(body).digest('hex');
+    const allowPrivate = config.webhookAllowPrivate, realLookup = dns.lookup;
+    try {
+      // private and local addresses are refused, on save and when a public name resolves to one at send time
+      config.webhookAllowPrivate = false;
+      const priv = await call('POST', W, { url, events: ['lead.created'] }, hana);
+      assert.equal(priv.status, 400);
+      assert.match(priv.body.error, /private or local/);
+      assert.equal(priv.body.details.fields[0].path, 'url');
+      assert.equal((await call('POST', W, { url: 'http://169.254.169.254/latest/meta-data', events: ['*'] }, hana)).status, 400);
+      assert.equal((await call('POST', W, { url: 'https://hooks.example.com/crm', events: ['*'] }, hana)).status, 201);
+      const sneaky = await M.Webhook.findOne({ url: 'https://hooks.example.com/crm' });
+      await M.Webhook.updateOne({ _id: sneaky._id }, { url: `http://rebind.example.com:${port}/x` });
+      dns.lookup = (host, opts, cb) => (host === 'rebind.example.com' ? (opts.all ? cb(null, [{ address: '127.0.0.1', family: 4 }]) : cb(null, '127.0.0.1', 4)) : realLookup(host, opts, cb));
+      const blocked = (await call('POST', `${W}/${sneaky._id}/test`, null, hana)).body;
+      assert.equal(blocked.status, 'failed');
+      assert.match(blocked.error, /resolves to a private address \(127\.0\.0\.1\)/);
+      assert.equal(got.length, 0, 'nothing may reach the private address');
+      dns.lookup = realLookup;
+      assert.equal((await call('DELETE', `${W}/${sneaky._id}`, null, hana)).status, 204);
+      config.webhookAllowPrivate = true;
+
+      // validation
+      const meta = (await call('GET', `${W}/meta`, null, hana)).body;
+      assert(meta.events.includes('lead.created') && meta.events.includes('deal.stage_changed'));
+      assert.equal(meta.maxAttempts, 6);
+      assert.equal((await call('POST', W, { url, events: [] }, hana)).status, 400);
+      const unknown = await call('POST', W, { url, events: ['lead.exploded'] }, hana);
+      assert.equal(unknown.status, 400);
+      assert.match(unknown.body.error, /Unknown event: lead\.exploded/);
+      assert.equal((await call('POST', W, { url: 'ftp://files.example.com/a', events: ['*'] }, hana)).status, 400);
+      assert.equal((await call('POST', W, { url, events: ['*'], secret: 'short' }, hana)).status, 400);
+
+      // create: a secret is generated, encrypted at rest, and never listed
+      const c = await call('POST', W, { name: 'Zap leads', url, events: ['lead.created', 'lead.status_changed'] }, hana);
+      assert.equal(c.status, 201, JSON.stringify(c.body));
+      const hook = c.body;
+      assert.equal(hook.secret, undefined);
+      const listed = (await call('GET', W, null, hana)).body;
+      assert.equal(listed.total, 1);
+      assert.equal(listed.data[0].secret, undefined);
+      const { secret } = (await call('POST', `${W}/${hook._id}/reveal-secret`, null, hana)).body;
+      assert.match(secret, /^whsec_[a-f\d]{48}$/);
+      const stored = await M.Webhook.findById(hook._id).select('+secret');
+      assert(!stored.secret.includes(secret), 'secret must be encrypted at rest');
+
+      // an event arrives signed, with the saved record; unsubscribed events are not sent
+      const lead = (await call('POST', '/api/leads', { name: 'Hook Lead', email: 'hook@lead.test', phone: '+919811100011' }, hana)).body;
+      const first = await waitFor(() => got.find((g) => JSON.parse(g.body).event === 'lead.created'));
+      const payload = JSON.parse(first.body);
+      assert.equal(first.headers['x-crm-event'], 'lead.created');
+      assert.equal(first.headers['x-crm-signature'], sig(secret, first.body));
+      assert.equal(payload.data.entity.id, lead._id);
+      assert.equal(payload.data.record.name, 'Hook Lead');
+      assert.equal(payload.data.record.email, 'hook@lead.test');
+      assert.equal(payload.company, String(stored.company));
+      const ok = await waitFor(async () => { const r = (await call('GET', `${W}/${hook._id}/deliveries`, null, hana)).body; return r.data[0]?.status === 'success' && r.data[0]; });
+      assert.equal(ok.responseStatus, 200);
+      assert.equal(ok.body, undefined, 'the list leaves out bodies');
+      assert.equal(first.headers['x-crm-delivery'], ok._id);
+      await emit(stored.company, 'payment.received', { kind: 'Deal', id: lead._id }, { amount: 5 });
+      assert.equal(await M.WebhookDelivery.countDocuments({ webhook: hook._id, event: 'payment.received' }), 0);
+
+      // the receiver fails: a retry is scheduled, and the scheduler sends the same bytes again
+      reply = 503;
+      await call('PATCH', `/api/leads/${lead._id}`, { status: 'contacted' }, hana);
+      const failing = await waitFor(() => M.WebhookDelivery.findOne({ webhook: hook._id, event: 'lead.status_changed', status: 'pending', attempts: 1 }));
+      assert.equal(failing.responseStatus, 503);
+      assert.match(failing.error, /HTTP 503/);
+      assert(failing.nextAttemptAt - Date.now() > 50e3, 'first retry about a minute later');
+      assert.equal((await call('GET', W, null, hana)).body.data[0].lastStatus, 'failed');
+      reply = 200;
+      await M.WebhookDelivery.updateOne({ _id: failing._id }, { nextAttemptAt: new Date(Date.now() - 1000) });
+      await webhooks.processDue();
+      const retried = await M.WebhookDelivery.findById(failing._id);
+      assert.equal(retried.status, 'success');
+      assert.equal(retried.attempts, 2);
+      const copies = got.filter((g) => JSON.parse(g.body).id === failing.eventId);
+      assert.equal(copies.length, 2);
+      assert.equal(copies[0].body, copies[1].body, 'retries send the same bytes');
+
+      // after the last attempt it gives up and says so in the Error Log
+      reply = 500;
+      await call('PATCH', `/api/leads/${lead._id}`, { status: 'qualified' }, hana);
+      const doomed = await waitFor(() => M.WebhookDelivery.findOne({ webhook: hook._id, event: 'lead.status_changed', status: 'pending', attempts: 1 }));
+      await M.WebhookDelivery.updateOne({ _id: doomed._id }, { attempts: webhooks.MAX_ATTEMPTS - 1, nextAttemptAt: new Date(Date.now() - 1000) });
+      await webhooks.processDue();
+      const gaveUp = await M.WebhookDelivery.findById(doomed._id);
+      assert.equal(gaveUp.status, 'failed');
+      assert.equal(gaveUp.nextAttemptAt, null);
+      const logged = await waitFor(async () => (await call('GET', '/api/error-logs?source=webhook', null, hana)).body.data[0]);
+      assert.match(logged.message, /Gave up delivering lead\.status_changed after 6 attempts/);
+
+      // send test: one try, no retries, result returned
+      reply = 200;
+      const t = (await call('POST', `${W}/${hook._id}/test`, null, hana)).body;
+      assert.equal(t.status, 'success');
+      assert.equal(t.kind, 'test');
+      assert.equal(JSON.parse(t.body).event, 'webhook.test');
+      reply = 410;
+      const tf = (await call('POST', `${W}/${hook._id}/test`, null, hana)).body;
+      assert.equal(tf.status, 'failed');
+      assert.equal(tf.nextAttemptAt, null, 'tests are not retried');
+      assert.match(tf.response, /"ok":false/);
+
+      // resend: same event id and body, new delivery
+      reply = 200;
+      const re = (await call('POST', `${W}/${hook._id}/deliveries/${gaveUp._id}/redeliver`, null, hana)).body;
+      assert.equal(re.status, 'success');
+      assert.equal(re.kind, 'redelivery');
+      assert.equal(re.eventId, gaveUp.eventId);
+      assert.equal(re.body, gaveUp.body);
+      assert.equal((await call('GET', `${W}/${hook._id}/deliveries/${re._id}`, null, hana)).body.responseStatus, 200);
+      assert.equal((await call('GET', `${W}/${hook._id}/deliveries?status=failed`, null, hana)).body.total, 2);
+
+      // a rotated secret signs from the next request; a secret saved in plain text before encryption still works
+      const rotated = (await call('POST', `${W}/${hook._id}/rotate-secret`, null, hana)).body.secret;
+      assert.notEqual(rotated, secret);
+      got.length = 0;
+      await call('POST', `${W}/${hook._id}/test`, null, hana);
+      assert.equal(got[0].headers['x-crm-signature'], sig(rotated, got[0].body));
+      await M.Webhook.updateOne({ _id: hook._id }, { secret: 'legacy-plain-secret-123' });
+      got.length = 0;
+      await call('POST', `${W}/${hook._id}/test`, null, hana);
+      assert.equal(got[0].headers['x-crm-signature'], sig('legacy-plain-secret-123', got[0].body));
+
+      // "*" stands alone; a paused webhook gets nothing
+      assert.deepEqual((await call('PATCH', `${W}/${hook._id}`, { events: ['lead.created', '*'] }, hana)).body.events, ['*']);
+      assert.equal((await call('PATCH', `${W}/${hook._id}`, { active: false }, hana)).body.active, false);
+      await emit(stored.company, 'lead.created', { kind: 'Lead', id: lead._id });
+      assert.equal(await M.WebhookDelivery.countDocuments({ webhook: hook._id, event: 'lead.created' }), 1);
+
+      // admins only, own company only
+      await call('POST', '/api/users', { name: 'Sal Hook', email: 'sal@hook.test', password: 'password123', role: 'sales' }, hana);
+      const sal = (await call('POST', '/api/auth/login', { email: 'sal@hook.test', password: 'password123' })).body.accessToken;
+      assert.equal((await call('GET', W, null, sal)).status, 403);
+      assert.equal((await call('POST', `${W}/${hook._id}/reveal-secret`, null, sal)).status, 403);
+      assert.equal((await call('GET', `${W}/${hook._id}/deliveries`, null, admin)).status, 404);
+      assert.equal((await call('POST', `${W}/${hook._id}/test`, null, admin)).status, 404);
+
+      // deleting removes its delivery history
+      assert.equal((await call('DELETE', `${W}/${hook._id}`, null, hana)).status, 204);
+      assert.equal(await M.WebhookDelivery.countDocuments({ webhook: hook._id }), 0);
+    } finally {
+      dns.lookup = realLookup;
+      config.webhookAllowPrivate = allowPrivate;
+      rcv.close(); rcv.closeAllConnections();
+    }
+  });
+
   await test('owner console: create client with modules, gates, seats, suspend, login-as', async () => {
     const bcrypt = require('bcryptjs');
     const M = require('../src/models');
