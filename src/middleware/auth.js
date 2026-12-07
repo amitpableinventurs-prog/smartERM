@@ -3,7 +3,7 @@ const jwt = require('jsonwebtoken');
 const config = require('../config');
 const { User } = require('../models');
 const { HttpError } = require('../utils/helpers');
-const { MODULES, hasModule, accessProblem } = require('../modules');
+const { MODULES, hasModule, userModules, accessProblem } = require('../modules');
 const tenants = require('../services/tenants');
 
 // c=create r=read u=update d=delete. '*' = everything.
@@ -70,9 +70,12 @@ async function authenticate(req, _res, next) {
   next();
 }
 
-// Blocks a route unless the company's licence includes one of the given modules.
+// Blocks a route unless the company's licence includes one of the given modules, and the super admin
+// gave this user one of them.
 const requireModule = (...keys) => (req, _res, next) => {
   if (!keys.some((k) => hasModule(req.company, k))) throw new HttpError(403, `Your plan does not include ${MODULES[keys[0]].label}`, { code: 'module_disabled' });
+  const mine = userModules(req.company, req.user);
+  if (!keys.some((k) => mine.includes(k))) throw new HttpError(403, `You do not have access to ${MODULES[keys.find((k) => hasModule(req.company, k))].label}. Ask your super admin.`, { code: 'module_not_assigned' });
   next();
 };
 
@@ -87,9 +90,12 @@ const authorize = (resource, action) => (req, _res, next) => {
   next();
 };
 
+// A super admin listed in PLATFORM_ADMINS manages every client (owner console API) from inside their panel.
+const isPlatformAdmin = (u) => !!u && u.active !== false && u.role === 'super_admin' && config.platformAdmins.includes(String(u.email).toLowerCase());
+
 // Mongo filter that limits restricted roles to their own records.
 function scopeFilter(req, resource) {
   return OWN_ONLY[req.user.role]?.includes(resource) ? { assignedTo: req.user._id } : {};
 }
 
-module.exports = { authenticate, authorize, requireModule, scopeFilter, signAccess, signRefresh, allowed };
+module.exports = { authenticate, authorize, requireModule, scopeFilter, signAccess, signRefresh, allowed, isPlatformAdmin };

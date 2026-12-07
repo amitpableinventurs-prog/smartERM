@@ -52,6 +52,8 @@ function check(data, spec, els) {
 const copyBtn = (text) => h('button', { class: 'btn sm sec', onclick: guard(async () => { await navigator.clipboard.writeText(text); toast('Copied'); }) }, 'Copy');
 
 let token = localStorage.getItem('owner_token');
+// Shown inside a platform admin's panel (Clients & Modules page) with a token from that panel session.
+const EMBEDDED = new URLSearchParams(location.search).has('embedded');
 async function api(path, opt = {}) {
   const res = await fetch('/api/owner' + path, {
     method: opt.method || 'GET',
@@ -188,7 +190,8 @@ async function openCompany(id, reload) {
         await api('/companies/' + id, { method: 'PATCH', body: { status: 'suspended', suspendReason: reason } });
         toast('Suspended: users are signed out and sending stops'); reload(); refresh(); return false;
       } },
-    { label: 'Open their panel', cls: 'sec', run: async () => {
+    // Not inside the panel: it would replace the platform admin's own panel session in this browser.
+    !EMBEDDED && { label: 'Open their panel', cls: 'sec', run: async () => {
       const r = await api(`/companies/${id}/login-as`, { method: 'POST' });
       // The panel at / reads its session from localStorage (same origin).
       localStorage.setItem('crm_user', JSON.stringify({ ...r.user, workspace: r.workspace }));
@@ -196,12 +199,13 @@ async function openCompany(id, reload) {
       window.open('/', '_blank');
       return false;
     } },
-  ]);
+  ].filter(Boolean));
 }
 
 // ---------- main screen ----------
 async function render() {
   const app = $('#app');
+  if (!token && EMBEDDED) { app.replaceChildren(h('p', { class: 'muted', style: 'padding:24px' }, 'Your session ended. Open Clients & Modules again from the menu.')); return; }
   if (!token) { app.replaceChildren(loginScreen()); return; }
   if (!MODS.length) MODS = await api('/modules');
   const me = await api('/me');
@@ -224,9 +228,9 @@ async function render() {
 
   q.addEventListener('input', guard(load));
   app.replaceChildren(h('div', { class: 'owner' },
-    h('div', { class: 'top' }, h('div', { class: 'ttl' }, h('h2', {}, 'Owner Console'), h('p', {}, `Signed in as ${me.email}`)),
+    h('div', { class: 'top' }, h('div', { class: 'ttl' }, h('h2', {}, EMBEDDED ? 'Clients' : 'Owner Console'), h('p', {}, EMBEDDED ? 'Each client gets only the modules you tick' : `Signed in as ${me.email}`)),
       h('button', { class: 'btn', onclick: () => newClient(load) }, '+ New client'),
-      h('button', { class: 'btn sec', onclick: () => { token = null; localStorage.removeItem('owner_token'); render(); } }, 'Sign out')),
+      !EMBEDDED && h('button', { class: 'btn sec', onclick: () => { token = null; localStorage.removeItem('owner_token'); render(); } }, 'Sign out')),
     stats,
     h('div', { class: 'card flush' }, h('div', { class: 'bar', style: 'padding:14px 16px 0' }, q),
       h('div', { class: 'tw' }, h('table', {}, h('thead', {}, h('tr', {}, ['Client', 'Modules', 'Users', 'Computers', 'Licence until', 'Status'].map((t) => h('th', {}, t)))), tbody)))));

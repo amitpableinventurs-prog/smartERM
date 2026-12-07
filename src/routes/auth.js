@@ -6,7 +6,7 @@ const { z } = require('zod');
 const config = require('../config');
 const { User, Device } = require('../models');
 const { validate } = require('../middleware/common');
-const { authenticate, signAccess, signRefresh } = require('../middleware/auth');
+const { authenticate, signAccess, signRefresh, isPlatformAdmin } = require('../middleware/auth');
 const { HttpError } = require('../utils/helpers');
 const { accessProblem } = require('../modules');
 const tenants = require('../services/tenants');
@@ -22,7 +22,7 @@ async function issue(user) {
   return { accessToken: signAccess(user), refreshToken };
 }
 
-const publicUser = (u) => ({ id: u._id, name: u.name, email: u.email, role: u.role, company: u.company, branch: u.branch });
+const publicUser = (u) => ({ id: u._id, name: u.name, email: u.email, role: u.role, company: u.company, branch: u.branch, platformAdmin: isPlatformAdmin(u) });
 
 const passwordRule = z.string().min(8).max(128);
 
@@ -45,7 +45,7 @@ router.post(
     // With ALLOW_SIGNUP=false only the platform owner creates companies (owner console).
     if (!config.allowSignup || (await tenants.tenantForHost(req.hostname))) throw new HttpError(403, 'Sign-up is disabled. Contact your provider for an account.');
     const { company, user } = await tenants.createCompany(req.body);
-    res.status(201).json({ user: publicUser(user), workspace: tenants.workspace(company), company: { id: company._id, name: company.name, apiKey: company.apiKey }, ...(await issue(user)) });
+    res.status(201).json({ user: publicUser(user), workspace: tenants.workspace(company, user), company: { id: company._id, name: company.name, apiKey: company.apiKey }, ...(await issue(user)) });
   }
 );
 
@@ -57,7 +57,7 @@ router.post('/login', validate(z.object({ email: z.string().email(), password: z
   const tenant = await tenants.tenantForHost(req.hostname);
   if (tenant && String(tenant._id) !== String(user.company)) throw new HttpError(401, 'Invalid credentials');
   const co = await assertCanSignIn(req, user);
-  res.json({ user: publicUser(user), workspace: tenants.workspace(co), ...(await issue(user)) });
+  res.json({ user: publicUser(user), workspace: tenants.workspace(co, user), ...(await issue(user)) });
 });
 
 // Refresh-token rotation: each token works once; reuse of an old one is rejected.
@@ -76,7 +76,15 @@ router.post('/logout', validate(z.object({ refreshToken: z.string() })), async (
   res.status(204).end();
 });
 
-router.get('/me', authenticate, (req, res) => res.json({ ...publicUser(req.user), workspace: tenants.workspace(req.company) }));
+router.get('/me', authenticate, (req, res) => res.json({ ...publicUser(req.user), workspace: tenants.workspace(req.company, req.user) }));
+
+// A platform admin (PLATFORM_ADMINS) opens the client console inside their panel: swap their session for an owner
+// token tied to their user. The owner API re-checks them on every call, so removing them from the list or
+// demoting them ends access at once.
+router.post('/owner-token', authenticate, (req, res) => {
+  if (!isPlatformAdmin(req.user)) throw new HttpError(403, 'Only your platform admins can manage clients');
+  res.json({ token: jwt.sign({ sub: String(req.user._id), via: 'panel' }, config.jwt.accessSecret, { audience: 'owner', expiresIn: config.ownerTokenTtl }) });
+});
 
 router.post('/change-password', authenticate, validate(z.object({ currentPassword: z.string(), newPassword: passwordRule })), async (req, res) => {
   const user = await User.findById(req.user._id).select('+password');

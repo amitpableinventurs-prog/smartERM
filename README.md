@@ -9,6 +9,7 @@ npm install
 cp .env.example .env      # set MONGODB_URI and the JWT secrets
 npm start                 # or: npm run dev
 npm test                  # end-to-end smoke test (uses an in-memory MongoDB, no setup needed)
+npm run test:live         # checks the real WhatsApp / Twilio / Meta setup (read-only; see below)
 npm run tunnel            # dev server on a public https address, for real Twilio calls from localhost
 ```
 
@@ -40,6 +41,10 @@ You (the platform owner) sit above every company. Data for all clients stays in 
 | Modules | Module gates in `src/app.js` return 403 for API routes outside the plan. Panel menus hide those pages. |
 | Suspended / expired | Every API call, login and token refresh is refused. Public form, SMS and WhatsApp webhooks are refused. Automation stops, and running broadcasts and drip campaigns are paused. |
 | Max users / computers | Creating or reactivating a user beyond the limit fails, and so does activating one computer too many. |
+
+**Clients from inside your own panel.** Put your own super admins in `PLATFORM_ADMINS` in `.env` (comma-separated emails, for example `PLATFORM_ADMINS=admin@demo.com`) and restart. Those users get a *Clients & Modules* page in their panel with the owner console in it: create clients, tick their modules and change licences without a separate owner login. Behind it, `POST /api/auth/owner-token` swaps their panel session for an owner token, and every owner API call checks again that they are an active, listed super admin, so removing someone ends their access immediately. Never list a client's admin. *Open their panel* is only in the standalone console, because it would replace your own panel session.
+
+**Module access per user.** Inside a client's panel, its super admin opens *Team & Users*, edits a user and picks that user's modules under *Module access*. Only modules in the client's licence can be picked. *All modules in your plan* (the default) also covers modules the owner adds later. A user then gets the modules that are in both the licence and their own list, and the role still decides which pages they see inside a module. A super admin always has every licensed module. Only a super admin can assign modules. Changes apply on the user's next request: `requireModule` in `src/middleware/auth.js` answers `module_not_assigned`, and the menu updates when the panel reloads. API: `modules` on `POST/PATCH /api/users`, an array of module keys, or `null` for all.
 
 Set `ALLOW_SIGNUP=false` to switch off public company sign-up, so that only you create companies.
 
@@ -198,7 +203,18 @@ Everything maps to the CRM. Each phone number is matched to a customer or lead u
 - **IVR Flows**: steps are say, keypad menu, AI voice agent (speech, knowledge base, goal), transfer, voicemail and hang up. Steps and keypad options can mark intents. The **call simulator** runs a flow in the browser (dial pad, typed or spoken answers, read-aloud) and maps the caller to the CRM like a real call. Real calls use TwiML (Twilio or TwiML-compatible providers).
 - **Twilio voice in one click**: when `TWILIO_ACCOUNT_SID` and `TWILIO_AUTH_TOKEN` are set in `.env`, Channel Providers › Voice shows **Connect Twilio**. It lists the account's voice numbers and verified caller IDs. Pick one as the caller ID. A bought Twilio number is also pointed at the company's IVR, so incoming calls are answered with no Twilio console setup. Verified caller IDs can only place outbound calls. A number that already answers calls for one company can't be taken by another. Trial accounts can only call numbers verified in Twilio.
   - Twilio must reach `PUBLIC_URL`, so `localhost` does not work. For local testing, run `npm run tunnel`. It opens a free Cloudflare quick tunnel (needs `cloudflared`) and starts the server with `PUBLIC_URL` set to the tunnel address. The address changes on every run, so click Connect Twilio again for incoming calls.
+- **WhatsApp Cloud API in one click**: when `META_WA_PHONE_NUMBER_ID` and `META_WA_ACCESS_TOKEN` (plus `META_WA_BUSINESS_ACCOUNT_ID` for templates) are set in `.env`, Channel Providers › WhatsApp shows **Connect WhatsApp**. It shows the number, its quality rating and approved templates, saves it as the company's WhatsApp provider, subscribes the Meta app to the business account, and gives the Callback URL and verify token to enter under WhatsApp › Configuration in the Meta app. Webhooks are checked against `META_APP_SECRET`. Meta sends all of an app's webhooks to one Callback URL, so a number belongs to one company. Use a System User token with `whatsapp_business_messaging` and `whatsapp_business_management`; temporary and personal tokens stop working.
+- **Check connection** (every provider card): read-only checks with the provider's API. It reports a bad or expired token, missing permissions, a sender that isn't on the account, a Twilio balance of 0 or an expired trial, a missing Meta verify token, and a `PUBLIC_URL` the provider can't reach. Nothing is sent.
 - **Call Logs**: every call with its path, keys pressed, transcript, intent, sentiment, AI summary and recording.
 - **DND**: opt-outs come from keywords, IVR choices or intents, and can be added manually. Every send path enforces the list, including workflows; a manual send to a DND number returns `409`.
+
+### Testing WhatsApp and IVR
+
+`npm test` runs the complete flows through the real provider adapters with only the provider APIs faked:
+- **WhatsApp on the Cloud API:** connecting from `.env` and Meta's webhook handshake. Signed messages create a lead and get an AI reply, and Meta retries are not handled twice. Also delivery/read/failed receipts, an agent reply, a template send, and an expired token.
+- **WhatsApp on Twilio:** signed messages, replies and status callbacks.
+- **IVR on Twilio:** an inbound menu, then transfer, voicemail and recording. The AI voice agent answers from the knowledge base. Outbound calls are checked for answer, no answer and opt-out to DND, plus an expired trial.
+
+`npm run test:live` checks the real setup: `.env` credentials, every company's saved providers, IVR flows and Meta ad account syncs. It exits non-zero with what to fix. To also send for real, add `-- --whatsapp +91XXXXXXXXXX` (template `hello_world` on Meta) or `-- --call +91XXXXXXXXXX` (needs a public `PUBLIC_URL`). Add `--company "Name"` to choose which company's providers to use.
 
 Bulk sending runs inside the scheduler: every 60 seconds, each running broadcast sends one batch of up to `ratePerMinute` messages or calls.

@@ -10,6 +10,7 @@
  * Credentials are stored AES-256-GCM encrypted and are never returned to the browser in clear text.
  */
 const crypto = require('crypto');
+const nodemailer = require('nodemailer');
 const config = require('../config');
 const M = require('../models');
 const { render } = require('../utils/helpers');
@@ -46,6 +47,7 @@ const FIELDS = {
   meta: [
     { k: 'phoneNumberId', label: 'Phone number ID', req: true },
     { k: 'accessToken', label: 'Permanent access token', secret: true, req: true },
+    { k: 'businessAccountId', label: 'WhatsApp Business Account ID (lists templates, turns on webhooks)' },
     { k: 'verifyToken', label: 'Webhook verify token (you choose it)', secret: true },
     { k: 'appSecret', label: 'App secret (validates webhook signatures)', secret: true },
     { k: 'apiVersion', label: 'Graph API version', placeholder: config.metaGraphVersion },
@@ -99,6 +101,15 @@ function mergeConfig(provider, oldCfg, incoming = {}, table = FIELDS) {
 // ---------- resolution ----------
 // The Twilio account in .env (TWILIO_ACCOUNT_SID / TWILIO_AUTH_TOKEN), shared by every company on this server.
 const serverTwilio = () => (config.twilio.sid && config.twilio.token ? { accountSid: config.twilio.sid, authToken: config.twilio.token } : null);
+// The WhatsApp Cloud API number in .env (META_WA_*), connected per company from Channel providers > WhatsApp.
+function serverMetaWhatsApp() {
+  const m = config.metaWhatsApp || {};
+  if (!m.phoneNumberId || !m.accessToken) return null;
+  return {
+    phoneNumberId: String(m.phoneNumberId), accessToken: m.accessToken, businessAccountId: m.businessAccountId || undefined,
+    appSecret: config.metaApp.appSecret || undefined, verifyToken: m.verifyToken || undefined,
+  };
+}
 
 async function resolve(company, channel) {
   const p = company && (await M.ChannelProvider.findOne({ company, channel }).select('+credentials'));
@@ -256,7 +267,10 @@ async function twilioAccount(cfg) {
     twilioApi(cfg, '/Balance.json').catch(() => null),
   ]);
   return {
-    name: acct.friendly_name, trial: acct.type === 'Trial', balance: balance && `${balance.balance} ${balance.currency}`,
+    name: acct.friendly_name, trial: acct.type === 'Trial', status: acct.status,
+    balance: balance && `${balance.balance} ${balance.currency}`, balanceValue: balance ? Number(balance.balance) : undefined,
+    incoming: own.incoming_phone_numbers.map((n) => ({ number: n.phone_number, sid: n.sid, voice: !!n.capabilities?.voice, sms: !!n.capabilities?.sms, voiceUrl: n.voice_url || '' })),
+    verified: verified.outgoing_caller_ids.map((n) => n.phone_number),
     numbers: [
       ...own.incoming_phone_numbers.filter((n) => n.capabilities?.voice).map((n) => ({ number: n.phone_number, name: n.friendly_name, sid: n.sid, owned: true, voiceUrl: n.voice_url || '' })),
       ...verified.outgoing_caller_ids.map((n) => ({ number: n.phone_number, name: n.friendly_name, owned: false })),
@@ -268,6 +282,118 @@ async function twilioAccount(cfg) {
 const twilioPointNumber = (cfg, sid, voiceUrl, statusUrl) => twilioApi(cfg, `/IncomingPhoneNumbers/${sid}.json`, {
   VoiceUrl: voiceUrl, VoiceMethod: 'POST', StatusCallback: statusUrl, StatusCallbackMethod: 'POST',
 });
+
+// ---------- Meta WhatsApp Cloud API account ----------
+const graphUrl = (cfg, path) => `https://graph.facebook.com/${cfg.apiVersion || config.metaGraphVersion}/${path}`;
+const metaGet = (cfg, path) => post(graphUrl(cfg, path), { method: 'GET', headers: { Authorization: `Bearer ${cfg.accessToken}` } });
+
+// The number behind a phone number ID and, with the business account ID, its message templates.
+async function metaWhatsAppAccount(cfg) {
+  const n = await metaGet(cfg, `${cfg.phoneNumberId}?fields=display_phone_number,verified_name,quality_rating,name_status`);
+  const t = cfg.businessAccountId ? await metaGet(cfg, `${cfg.businessAccountId}/message_templates?fields=name,status,language,category&limit=100`).catch(() => null) : null;
+  return {
+    number: n.display_phone_number ? '+' + String(n.display_phone_number).replace(/\D/g, '') : '', name: n.verified_name, quality: n.quality_rating, nameStatus: n.name_status,
+    templates: t ? (t.data || []).map((x) => ({ name: x.name, language: x.language, status: x.status, category: x.category })) : null,
+  };
+}
+
+// Makes the WhatsApp Business Account send its webhooks (messages, receipts) to the Meta app. Safe to repeat.
+const metaSubscribeApp = (cfg) => post(graphUrl(cfg, `${cfg.businessAccountId}/subscribed_apps`), { headers: { Authorization: `Bearer ${cfg.accessToken}` } });
+
+// Type, expiry and permissions of a Meta token, read with the app token (META_APP_ID|META_APP_SECRET). null without the app.
+async function metaTokenInfo(accessToken) {
+  const { appId, appSecret } = config.metaApp;
+  if (!appId || !appSecret || !accessToken) return null;
+  const r = await post(`https://graph.facebook.com/${config.metaGraphVersion}/debug_token?input_token=${encodeURIComponent(accessToken)}`, { method: 'GET', headers: { Authorization: `Bearer ${appId}|${appSecret}` } });
+  const d = r.data || {};
+  return { valid: !!d.is_valid, type: d.type, scopes: d.scopes || [], expiresAt: d.expires_at ? new Date(d.expires_at * 1000) : null, error: d.error?.message };
+}
+
+// ---------- connection check ----------
+const SANDBOX_WA = '+14155238886';
+const e164 = (v) => String(v || '').replace(/^whatsapp:/i, '').replace(/[\s().-]/g, '');
+
+/**
+ * Checks a channel's provider with read-only API calls; nothing is sent.
+ * Returns { ok, provider, from, details, problems, notes }: problems stop delivery, notes are worth knowing.
+ * webhookToken: the provider record's token, to tell whether a Twilio number already answers for it.
+ */
+async function check(prov, channel, { webhookToken } = {}) {
+  const problems = [], notes = [], details = {};
+  const out = () => ({ ok: !problems.length, provider: prov.type, from: prov.from || '', details, problems, notes });
+  if (prov.type === 'simulated') { problems.push('Simulated: nothing is really sent. Choose a provider and save it.'); return out(); }
+  const publicOk = isPublicUrl(config.publicUrl);
+  const unreachable = `PUBLIC_URL (${config.publicUrl || 'not set'}) is not reachable from the internet`;
+  if (channel === 'voice' && !publicOk) problems.push(`${unreachable}, so the voice provider cannot fetch your IVR and every call fails. Set your public https address, or run "npm run tunnel" for local testing.`);
+  else if (channel !== 'email' && !publicOk) notes.push(`${unreachable}: sending works, but incoming messages and delivery reports cannot arrive. Set your public https address, or run "npm run tunnel".`);
+
+  if (prov.type === 'twilio') {
+    let a;
+    try { a = await twilioAccount(prov.cfg); } catch (e) { problems.push(e.message); return out(); }
+    Object.assign(details, { account: a.name, trial: a.trial, balance: a.balance });
+    if (a.status && a.status !== 'active') problems.push(`The Twilio account is ${a.status}.`);
+    if (a.balanceValue != null && a.balanceValue <= 0) {
+      problems.push(`Twilio balance is ${a.balance}, so Twilio refuses messages and calls${a.trial ? ' (the trial has expired or its credit is used up)' : ''}. Add funds or upgrade in the Twilio console > Billing.`);
+    }
+    if (a.trial) notes.push('Trial account: Twilio only reaches numbers verified in its console (Phone Numbers > Verified Caller IDs) and plays a trial notice first.');
+    const from = e164(prov.from);
+    const own = a.incoming.find((n) => n.number === from);
+    if (channel === 'whatsapp') {
+      if (from === SANDBOX_WA) notes.push('Twilio WhatsApp sandbox: each recipient must first send "join <your sandbox code>" to +1 415 523 8886 (Twilio console > Messaging > Try it out > Send a WhatsApp message). Sandbox sessions end after 72 hours.');
+      else if (!own) notes.push(`${from || 'The sender'} is not a number on this Twilio account; it must be a WhatsApp sender approved in Twilio.`);
+    } else if (channel === 'sms') {
+      if (/^\+\d+$/.test(from) && !own) problems.push(`${from} is not a number on this Twilio account.`);
+      else if (own && !own.sms) problems.push(`${from} cannot send SMS (the number has no SMS capability).`);
+      else if (!own) notes.push(`"${prov.from}" is an alphanumeric sender ID: it only works in countries that allow them, and people cannot reply.`);
+    } else if (channel === 'voice') {
+      if (!own && !a.verified.includes(from)) problems.push(`${from || 'The caller ID'} is not a voice number or verified caller ID on this Twilio account. Use Connect Twilio to pick one.`);
+      else if (own && !own.voice) problems.push(`${from} cannot make calls (the number has no voice capability).`);
+      else if (!own) notes.push(`${from} is a verified caller ID: outbound calls only.`);
+      else if (webhookToken && !own.voiceUrl.includes(webhookToken)) notes.push(`Incoming calls to ${from} are not answered by this CRM yet. Click Connect Twilio (with a public PUBLIC_URL) to point the number here.`);
+    }
+    return out();
+  }
+
+  if (prov.type === 'meta') {
+    const cfg = prov.cfg || {};
+    try {
+      const n = await metaWhatsAppAccount(cfg);
+      Object.assign(details, { number: n.number, name: n.name, quality: n.quality });
+      if (n.templates) {
+        details.templates = n.templates.filter((t) => t.status === 'APPROVED').map((t) => `${t.name} (${t.language})`);
+        if (!details.templates.length) notes.push('No approved message templates: you can only message people who wrote to you in the last 24 hours.');
+      }
+      if (n.quality === 'RED') notes.push('Meta rates this number RED for quality, so its sending limits may be lowered.');
+    } catch (e) { problems.push(e.message); }
+    try {
+      const t = await metaTokenInfo(cfg.accessToken);
+      if (t) {
+        details.token = { type: t.type, expires: t.expiresAt ? t.expiresAt.toISOString().slice(0, 10) : 'never', scopes: t.scopes };
+        if (!t.valid && !problems.length) problems.push(`The Meta access token is not valid: ${t.error || 'expired or revoked'}.`);
+        // Shown for dead tokens too: renewing a token made for ads (ads_management) will not make WhatsApp work.
+        if ((t.valid || t.scopes.length) && !t.scopes.includes('whatsapp_business_messaging')) {
+          problems.push(`The access token lacks the whatsapp_business_messaging permission (it has: ${t.scopes.join(', ') || 'none'}). Create a System User token with whatsapp_business_messaging and whatsapp_business_management.`);
+        }
+        if (t.valid && t.expiresAt) notes.push(`The access token expires on ${t.expiresAt.toISOString().slice(0, 10)}. A System User token (Business Settings > System users) never expires.`);
+      }
+    } catch { /* token details are extra information only */ }
+    if (!cfg.verifyToken) problems.push('No webhook verify token is saved, so Meta cannot verify the Callback URL and incoming messages and receipts never arrive. Set one here and type the same value in the Meta app (WhatsApp > Configuration).');
+    if (!cfg.appSecret) notes.push('No app secret saved, so webhook signatures are not checked.');
+    return out();
+  }
+
+  if (prov.type === 'smtp') {
+    const cfg = prov.cfg || {};
+    try {
+      await nodemailer.createTransport({ host: cfg.host, port: Number(cfg.port) || 587, secure: Number(cfg.port) === 465, auth: cfg.user ? { user: cfg.user, pass: cfg.pass } : undefined, connectionTimeout: 10000 }).verify();
+      details.server = `${cfg.host}:${Number(cfg.port) || 587}`;
+    } catch (e) { problems.push(`SMTP: ${e.message}`); }
+    return out();
+  }
+
+  notes.push('HTTP gateways cannot be checked without sending: use Send test.');
+  return out();
+}
 
 // ---------- webhook verification ----------
 const safeEqual = (a = '', b = '') => {
@@ -289,4 +415,5 @@ function metaSignatureOk(appSecret, rawBody, header) {
 module.exports = {
   seal, unseal, FIELDS, ALLOWED, maskedConfig, mergeConfig, resolve, sendMessage, placeCall, callbackUrl, isPublicUrl,
   serverTwilio, twilioAccount, twilioPointNumber, twilioSignatureOk, metaSignatureOk, safeEqual,
+  serverMetaWhatsApp, metaWhatsAppAccount, metaSubscribeApp, metaTokenInfo, check, e164,
 };

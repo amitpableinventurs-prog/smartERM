@@ -48,6 +48,12 @@ module.exports = {
   // Meta app for "Connect with Facebook" (Ads > Ad accounts). LOGIN_CONFIG_ID = a Facebook Login for Business
   // configuration that issues system-user tokens, which never expire; without it tokens last 60 days.
   metaApp: { appId: env.META_APP_ID, appSecret: env.META_APP_SECRET, loginConfigId: env.META_LOGIN_CONFIG_ID },
+  // A WhatsApp Business number on the WhatsApp Cloud API (Channel providers > WhatsApp > Connect WhatsApp). Meta signs its
+  // webhooks with META_APP_SECRET; META_WA_VERIFY_TOKEN is what you type into the app's webhook settings (generated if empty).
+  metaWhatsApp: {
+    phoneNumberId: env.META_WA_PHONE_NUMBER_ID, businessAccountId: env.META_WA_BUSINESS_ACCOUNT_ID,
+    accessToken: env.META_WA_ACCESS_TOKEN, verifyToken: env.META_WA_VERIFY_TOKEN,
+  },
   webhookSecret: env.WEBHOOK_SECRET || 'dev-webhook-secret',
   // Outbound webhooks (Admin > Webhooks) may POST to private / localhost addresses. Off by default: on a shared
   // server it would let a client's admin reach internal services.
@@ -61,6 +67,9 @@ module.exports = {
   // false = only the platform owner creates companies (owner console at /owner.html).
   allowSignup: env.ALLOW_SIGNUP !== 'false',
   ownerTokenTtl: env.OWNER_TOKEN_TTL || '12h',
+  // Super admins (by email) who also manage every client from inside their own panel ("Clients & Modules" page).
+  // Leave empty to manage clients only from the owner console. Never list a client's admin here.
+  platformAdmins: (env.PLATFORM_ADMINS || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean),
   // Desktop installs: how long the app keeps working offline before it must re-check its licence.
   offlineGraceDays: +env.OFFLINE_GRACE_DAYS || 7,
   // Built desktop installers are served from here at /downloads.

@@ -16,6 +16,7 @@ const { HttpError, assertValid } = require('../utils/helpers');
 const { MODULES, MODULE_KEYS, accessProblem } = require('../modules');
 const tenants = require('../services/tenants');
 const { issue } = require('./auth');
+const { isPlatformAdmin } = require('../middleware/auth');
 
 const router = express.Router();
 
@@ -26,6 +27,12 @@ async function ownerAuth(req, _res, next) {
   const h = req.headers.authorization || '';
   let payload;
   try { payload = jwt.verify(h.slice(7), config.jwt.accessSecret, { audience: 'owner' }); } catch { throw new HttpError(401, 'Owner sign-in required'); }
+  if (payload.via === 'panel') { // a platform admin from inside their panel (see POST /api/auth/owner-token)
+    const user = await M.User.findById(payload.sub);
+    if (!isPlatformAdmin(user) || accessProblem(await tenants.getCompany(user.company))) throw new HttpError(401, 'Owner sign-in required');
+    req.owner = { _id: null, name: user.name, email: user.email, viaPanel: true };
+    return next();
+  }
   const owner = await M.Owner.findById(payload.sub);
   if (!owner || !owner.active) throw new HttpError(401, 'Owner sign-in required');
   req.owner = owner;
@@ -40,9 +47,10 @@ router.post('/login', validate(z.object({ email: z.string().email(), password: z
 
 router.use(ownerAuth);
 
-router.get('/me', (req, res) => res.json({ name: req.owner.name, email: req.owner.email }));
+router.get('/me', (req, res) => res.json({ name: req.owner.name, email: req.owner.email, viaPanel: !!req.owner.viaPanel }));
 
 router.post('/change-password', validate(z.object({ currentPassword: z.string(), newPassword: z.string().min(8).max(128) })), async (req, res) => {
+  if (req.owner.viaPanel) throw new HttpError(400, 'Change your password in your own panel');
   const o = await M.Owner.findById(req.owner._id).select('+password');
   if (!(await bcrypt.compare(req.body.currentPassword, o.password))) throw new HttpError(401, 'Current password is wrong');
   o.password = await bcrypt.hash(req.body.newPassword, 10);
@@ -150,7 +158,7 @@ router.post('/companies/:id/login-as', async (req, res) => {
   const admin = await M.User.findOne({ company: co._id, role: 'super_admin', active: true }).sort('createdAt');
   if (!admin) throw new HttpError(404, 'This company has no active super admin');
   await M.AuditLog.create({ company: co._id, user: admin._id, method: 'POST', path: `owner login-as by ${req.owner.email}`, resource: 'owner', action: 'login_as', status: 200, ip: req.ip });
-  res.json({ user: { id: admin._id, name: admin.name, email: admin.email, role: admin.role, company: co._id }, workspace: tenants.workspace(co), ...(await issue(admin)) });
+  res.json({ user: { id: admin._id, name: admin.name, email: admin.email, role: admin.role, company: co._id }, workspace: tenants.workspace(co, admin), ...(await issue(admin)) });
 });
 
 // ---- custom domains ----

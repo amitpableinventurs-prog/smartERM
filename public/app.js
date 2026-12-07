@@ -40,6 +40,7 @@ const ICONS = {
   reports: '<line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/>',
   ai: '<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>',
   pipelines: '<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>',
+  clients: '<rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"/>',
   users: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
   errors: '<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
   audit: '<path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/>',
@@ -199,7 +200,26 @@ function ruleAttrs(f, r) {
   return {};
 }
 
+// Which licensed modules a user may use. "All modules" (null) also covers modules the company gets later.
+function moduleChecks(val) {
+  const ws = S.user?.workspace || {};
+  const lic = ws.licensed || (ws.modules || []).map((key) => ({ key, label: key }));
+  const box = (checked, value) => { const cb = h('input', { type: 'checkbox', style: 'width:auto;margin:0 8px 0 0', value }); cb.checked = checked; return cb; };
+  const all = box(!Array.isArray(val));
+  const boxes = lic.map((m) => box(!Array.isArray(val) || val.includes(m.key), m.key));
+  const row = (cb, ...text) => h('label', { style: 'display:flex;align-items:center;margin:6px 0;font-weight:normal' }, cb, ...text);
+  const sync = () => boxes.forEach((cb) => { cb.disabled = all.checked; if (all.checked) cb.checked = true; });
+  all.addEventListener('change', sync);
+  sync();
+  const el = h('div', { class: 'modchecks' },
+    row(all, h('b', {}, 'All modules in your plan'), h('span', { class: 'muted', style: 'margin-left:6px' }, '(also ones added later)')),
+    h('div', { style: 'padding-left:24px' }, boxes.map((cb, i) => row(cb, lic[i].label))));
+  el.getValue = () => (all.checked ? null : boxes.filter((cb) => cb.checked).map((cb) => cb.value));
+  return el;
+}
+
 function fieldEl(f, val, rule) {
+  if (f.type === 'modules') return moduleChecks(val);
   if (val && typeof val === 'object' && val._id) val = val._id; // populated reference -> id
   let el;
   if (f.type === 'ref') {
@@ -223,6 +243,7 @@ function fieldEl(f, val, rule) {
   return el;
 }
 function readField(f, el) {
+  if (f.type === 'modules') return el.getValue(); // null = all modules
   if (el.validity?.badInput) throw new Error('bad input'); // e.g. letters typed into a number or date box
   const v = f.type === 'checkbox' ? el.checked : el.value.trim();
   if (v === '' || v == null) return undefined;
@@ -351,7 +372,7 @@ function listModule(cfg) {
 
     function edit(row) {
       if (cfg.editor) return cfg.editor(row, load); // a module with its own editor (e.g. the workflow builder)
-      const fields = cfg.fields.filter((f) => (row ? !f.createOnly : !f.editOnly));
+      const fields = cfg.fields.filter((f) => (row ? !f.createOnly : !f.editOnly) && (!f.show || f.show(row)));
       const f = form(fields, row || {}, cfg.spec);
       modal((row ? 'Edit ' : 'New ') + cfg.title, f, [{ label: 'Save', run: async () => {
         const body = f.values();
@@ -694,11 +715,29 @@ MODULES.ai = { title: 'AI Assistant', render: async (root) => {
   root.append(h('p', { class: 'muted' }, `AI mode: ${aiStatus.mode}${aiStatus.llmConfigured ? '' : ' (add GROQ_API_KEY, OPENAI_API_KEY or GEMINI_API_KEY for LLM output)'}`));
 } };
 
-MODULES.users = { title: 'Team & Users', render: listModule({
+// Module access text for the users table. The role still decides which pages inside a module a user sees.
+function accessText(u) {
+  if (u.role === 'super_admin' || u.modules == null) return 'All modules';
+  if (!u.modules.length) return 'None';
+  const lic = S.user?.workspace?.licensed || [];
+  return u.modules.map((k) => lic.find((m) => m.key === k)?.label || k).join(', ');
+}
+// Built on each visit: only a super admin assigns modules, and never to another super admin (they have everything).
+// The client console (owner.html) inside the panel, signed in with a short-lived owner token for this platform admin.
+MODULES.clients = { title: 'Clients & Modules', render: async (root) => {
+  const { token } = await api('/auth/owner-token', { method: 'POST' });
+  localStorage.setItem('owner_token', token);
+  root.append(h('iframe', { src: '/owner.html?embedded=1', title: 'Clients & Modules', style: 'width:100%;height:calc(100vh - 150px);min-height:560px;border:0;border-radius:14px;background:var(--bg,#f4f5fb)' }));
+} };
+
+MODULES.users = { title: 'Team & Users', render: (root) => listModule({
   res: 'users', path: '/users', title: 'User', spec: 'user', search: false, noDelete: true, filterField: 'role', filterOpts: ['super_admin', 'admin', 'manager', 'sales', 'support', 'ads_manager', 'hr_manager', 'comm_manager', 'telecaller'],
-  cols: [{ k: 'name', who: true }, { k: 'email' }, { k: 'role', pill: true }, { k: 'branch' }, { k: 'active', pill: true }],
-  fields: [{ k: 'name', req: true }, { k: 'email', req: true, createOnly: true }, { k: 'password', type: 'password', label: 'Password (min 8)' }, { k: 'role', type: 'select', opts: ['admin', 'manager', 'sales', 'support', 'ads_manager', 'hr_manager', 'comm_manager', 'telecaller'], req: true }, { k: 'branch' }, { k: 'active', type: 'checkbox', editOnly: true }],
-}) };
+  note: S.user.role === 'super_admin' ? 'Edit a user to choose which modules of your plan they can use.' : null,
+  rows: (rs) => rs.map((u) => ({ ...u, access: accessText(u) })),
+  cols: [{ k: 'name', who: true }, { k: 'email' }, { k: 'role', pill: true }, { k: 'access', label: 'Module access' }, { k: 'branch' }, { k: 'active', pill: true }],
+  fields: [{ k: 'name', req: true }, { k: 'email', req: true, createOnly: true }, { k: 'password', type: 'password', label: 'Password (min 8)' }, { k: 'role', type: 'select', opts: ['admin', 'manager', 'sales', 'support', 'ads_manager', 'hr_manager', 'comm_manager', 'telecaller'], req: true }, { k: 'branch' },
+    { k: 'modules', type: 'modules', label: 'Module access', show: (row) => S.user.role === 'super_admin' && row?.role !== 'super_admin' }, { k: 'active', type: 'checkbox', editOnly: true }],
+})(root) };
 
 MODULES.pipelines = { title: 'Pipelines', render: listModule({
   res: 'pipelines', path: '/pipelines', title: 'Pipeline', spec: 'pipeline', search: false,
@@ -964,10 +1003,13 @@ MODULES.webhooks = { title: 'Webhooks', render: async (root) => {
 } };
 
 MODULES.dashboard = { title: 'Dashboard', render: async (root) => {
+  // Revenue and funnel charts come from the Reports module: without it they are left out, not shown as empty.
+  const mods = S.user?.workspace?.modules;
+  const reports = !mods || mods.includes('reports');
   const [d, rev, fun] = await Promise.all([
     api('/reports/dashboard'),
-    api('/reports/revenue').catch(() => null),
-    api('/reports/funnel').catch(() => null),
+    reports ? api('/reports/revenue').catch(() => null) : null,
+    reports ? api('/reports/funnel').catch(() => null) : null,
   ]);
   const stat = (v, l, ic, c, sub) => h('div', { class: 'stat', style: `--c:${c}` }, h('div', { class: 'ico' }, icon(ic)), h('div', {}, h('b', {}, v), h('span', {}, l), sub && h('div', {}, h('em', {}, sub))));
   const hr = new Date().getHours();
@@ -984,13 +1026,13 @@ MODULES.dashboard = { title: 'Dashboard', render: async (root) => {
       stat(d.conversionRate + '%', 'Conversion rate', 'reports', '#0a8bd6'),
       stat(money(d.salesRevenue), 'Sales revenue', 'ai', '#8b5cf6', `${money(d.revenueThisMonth)} this month`),
       stat(money(d.openPipeline.value), `Open pipeline · ${d.openPipeline.deals} deals`, 'pipelines', '#e5484d')),
-    h('div', { class: 'two' },
+    ...(reports ? [h('div', { class: 'two' },
       h('div', { class: 'card' }, h('div', { class: 'hd' }, h('h3', {}, 'Revenue by month')),
         rev && rev.months.length ? (() => { const max = Math.max(...rev.months.map((m) => m.revenue), 1);
           return h('div', { class: 'bars' }, rev.months.map((m) => h('div', { class: 'b', title: money(m.revenue) }, h('em', {}, money(m.revenue)), h('i', { style: `height:${Math.max(3, (m.revenue / max) * 100)}%` }), h('small', {}, m.month.slice(2)))));
         })() : h('p', { class: 'muted' }, 'No won deals yet.')),
       h('div', { class: 'card' }, h('div', { class: 'hd' }, h('h3', {}, 'Sales funnel')),
-        fun && fun.total ? fun.funnel.map((f) => h('div', { class: 'hbar' }, h('label', {}, f.stage.replace('_', ' ')), h('div', { class: 'tr' }, h('i', { style: `width:${f.pct}%` })), h('span', {}, `${f.reached} · ${f.pct}%`))) : h('p', { class: 'muted' }, 'No leads yet.'))),
+        fun && fun.total ? fun.funnel.map((f) => h('div', { class: 'hbar' }, h('label', {}, f.stage.replace('_', ' ')), h('div', { class: 'tr' }, h('i', { style: `width:${f.pct}%` })), h('span', {}, `${f.reached} · ${f.pct}%`))) : h('p', { class: 'muted' }, 'No leads yet.')))] : []),
     h('div', { class: 'two' },
       h('div', { class: 'card flush' }, h('div', { class: 'hd', style: 'padding:18px 18px 0' }, h('h3', {}, '🔥 Hottest leads')),
         d.topLeads.length ? table(d.topLeads.map((l) => ({ lead: l.name, score: l.score + '%', status: l.status }))) : h('p', { class: 'empty' }, 'No open leads.')),
@@ -1612,12 +1654,12 @@ function applyBranding(color) {
   if (/^#[0-9a-f]{6}$/i.test(color || '')) document.documentElement.style.setProperty('--brand', color);
   else document.documentElement.style.removeProperty('--brand');
 }
-const GROUPS = [['Overview', ['dashboard']], ['Sales', ['leads', 'customers', 'deals', 'tasks']], ['Engage', ['communications', 'templates', 'campaigns', 'workflows']], ['Insights', ['reports', 'ai']], ['Communication Hub', HUB], ['Advertising', ADS], ['People & Payroll', HRP], ['Me', ['myspace']], ['Admin', ['pipelines', 'users', 'audit', 'errors', 'company', 'webhooks']], ['', ['notifications']]];
+const GROUPS = [['Overview', ['dashboard']], ['Sales', ['leads', 'customers', 'deals', 'tasks']], ['Engage', ['communications', 'templates', 'campaigns', 'workflows']], ['Insights', ['reports', 'ai']], ['Communication Hub', HUB], ['Advertising', ADS], ['People & Payroll', HRP], ['Me', ['myspace']], ['Admin', ['pipelines', 'users', 'audit', 'errors', 'company', 'webhooks']], ['Platform', ['clients']], ['', ['notifications']]];
 const SUBS = {
   dashboard: 'Your business at a glance', leads: 'Capture, score and move prospects through the pipeline', customers: 'Profiles, purchases and relationship health',
   deals: 'Track opportunities and revenue', tasks: 'Follow-ups, reminders and to-dos', communications: 'Every call, email and message in one place',
   templates: 'Reusable messages with personalisation', campaigns: 'Blasts and multi-step drip sequences', workflows: 'Automate repetitive work with triggers and steps',
-  reports: 'Performance, conversion and revenue', ai: 'Smart search, forecasts and churn risk', pipelines: 'Customise your sales stages', users: 'Manage your team and roles',
+  reports: 'Performance, conversion and revenue', ai: 'Smart search, forecasts and churn risk', pipelines: 'Customise your sales stages', users: 'Manage your team and roles', clients: 'Create clients and tick the modules each one gets',
   audit: 'Who changed what, and when', errors: 'What failed, for whom, and why: trace it by its Ref',
   hrdash: 'Headcount, attendance and payroll at a glance', hremp: 'Employee records, salary and bank details', hrattend: 'Daily roster and monthly attendance sheet',
   hrleave: 'Approve leave and keep balances right', hrholidays: 'Company holidays (not counted as working days)', hrpayroll: 'Run monthly payroll from attendance and publish payslips',
@@ -1693,7 +1735,8 @@ async function render() {
   const ws = S.user.workspace || {};
   applyBranding(ws.branding?.color);
   document.title = ws.name ? `${ws.name} · ${brandName()}` : brandName();
-  const menu = (MENU[S.user.role] || MENU.support).filter(licensed);
+  // Clients & Modules: only your own super admins listed in PLATFORM_ADMINS (the server checks again).
+  const menu = [...(MENU[S.user.role] || MENU.support), ...(S.user.platformAdmin ? ['clients'] : [])].filter(licensed);
   let page = route();
   if (!menu.includes(page)) page = menu[0];
   const bell = h('a', { class: 'iconbtn', href: '#/notifications', title: 'Notifications' }, icon('notifications'));

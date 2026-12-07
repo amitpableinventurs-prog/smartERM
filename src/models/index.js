@@ -77,6 +77,8 @@ const User = make('User', {
   password: { type: String, required: true, select: false },
   role: { type: String, enum: ROLES, default: 'sales' },
   branch: String,
+  // Modules the super admin let this user use, within the company licence. Unset = all licensed modules.
+  modules: { type: [{ type: String, enum: MODULE_KEYS }], default: undefined },
   active: { type: Boolean, default: true },
   refreshTokens: { type: [String], select: false, default: [] },
   fcmToken: String,

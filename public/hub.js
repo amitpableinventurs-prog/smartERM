@@ -788,15 +788,51 @@ MODULES.providers = { title: 'Channel Providers', render: async (root) => {
           toast(r.inbound === 'on' ? `Connected: calls to ${r.from} are answered by your IVR` : r.inbound === 'needs_public_url' ? 'Connected for outbound calls. Incoming calls start once PUBLIC_URL is public and you connect again.' : 'Connected for outbound calls');
         } }]);
       });
+      // WhatsApp: the WhatsApp Cloud API number from .env in one click, then the two values to type into the Meta app.
+      const connectMeta = guard(async () => {
+        const a = await api('/hub/providers/whatsapp/meta');
+        const approved = (a.templates || []).filter((t) => t.status === 'APPROVED');
+        const notes = [
+          !a.publicUrlOk && h('div', { class: 'warnbar' }, `Meta cannot reach PUBLIC_URL (${a.publicUrl || 'not set'}), so sending works but incoming messages and read receipts will not arrive. Use your public https address, or "npm run tunnel" for local testing.`),
+          !a.appSecretSet && h('div', { class: 'infobar' }, 'META_APP_SECRET is not set, so webhook signatures will not be checked.'),
+          a.templates && !approved.length && h('div', { class: 'infobar' }, 'This number has no approved message templates yet: you can only message people who wrote to you in the last 24 hours.'),
+        ];
+        modal('Connect WhatsApp', h('div', {},
+          h('p', {}, h('b', {}, a.number || 'WhatsApp number'), ` · ${a.name || ''}${a.quality ? ' · quality ' + a.quality : ''}`),
+          approved.length ? h('p', { class: 'muted' }, 'Approved templates: ' + approved.map((t) => `${t.name} (${t.language})`).join(', ')) : null,
+          notes), [{ label: 'Connect', run: async () => {
+          const r = await api('/hub/providers/whatsapp/meta', { method: 'POST' });
+          draw(r);
+          const st = r.setup;
+          modal('Finish in the Meta app', h('div', {},
+            h('p', {}, 'In developers.facebook.com › your app › WhatsApp › Configuration › Webhook, click Edit and enter:'),
+            copyRow('Callback URL', st.callbackUrl), copyRow('Verify token', st.verifyToken),
+            h('p', {}, 'Then click Verify and save, and under Webhook fields subscribe to ', h('b', {}, 'messages'), '.'),
+            st.subscribed ? h('div', { class: 'infobar' }, 'The WhatsApp Business Account is subscribed to this app.')
+              : st.subscribeError ? h('div', { class: 'warnbar' }, 'Could not subscribe the app to the business account: ' + st.subscribeError) : null,
+            !st.publicUrlOk && h('div', { class: 'warnbar' }, 'PUBLIC_URL is not public yet, so Meta cannot verify this Callback URL.')));
+        } }]);
+      });
+      // Read-only check with the provider's API: credentials, sender, balance, token permissions, webhook reachability.
+      const checkConn = guard(async () => {
+        const r = await api(`/hub/providers/${p.channel}/check`);
+        const facts = Object.entries(r.details || {}).map(([k, v]) => h('li', {}, h('b', {}, k + ': '), Array.isArray(v) ? v.join(', ') || '—' : v && typeof v === 'object' ? Object.entries(v).map(([a, b]) => `${a} ${Array.isArray(b) ? b.join(', ') : b}`).join(' · ') : String(v)));
+        modal(`${HUB_LABEL[p.channel]} connection`, h('div', {},
+          r.ok ? h('div', { class: 'infobar' }, `Ready: ${NAMES[r.provider]?.split(' (')[0] || r.provider} accepts these credentials.`) : h('div', { class: 'warnbar' }, 'Not ready: fix the problems below.'),
+          r.problems.length ? [h('label', {}, 'Problems'), h('ul', { style: 'overflow-wrap:anywhere' }, r.problems.map((x) => h('li', {}, x)))] : null,
+          r.notes.length ? [h('label', {}, 'Good to know'), h('ul', { style: 'overflow-wrap:anywhere' }, r.notes.map((x) => h('li', {}, x)))] : null,
+          facts.length ? [h('label', {}, 'Details'), h('ul', { class: 'muted', style: 'overflow-wrap:anywhere' }, facts)] : null));
+      });
       setKids(box,
         h('div', { class: 'hd' }, h('h3', { class: 'ttl-ic' }, icon(p.channel === 'email' ? 'send' : p.channel === 'sms' ? 'bulksms' : p.channel === 'whatsapp' ? 'bulkwa' : 'ivrcalls'), HUB_LABEL[p.channel]),
           p.provider === 'simulated' ? h('span', { class: 'pill paused' }, 'Simulated') : h('span', { class: 'pill ' + (p.active ? 'active' : 'paused') }, NAMES[p.provider].split(' (')[0])),
         p.channel === 'voice' && meta.serverTwilio && can('hubsetup', 'u') && h('div', { class: 'infobar row' }, h('span', { class: 'grow' }, 'Twilio is set up on this server.'), h('button', { class: 'btn sm', onclick: connectTwilio }, 'Connect Twilio')),
+        p.channel === 'whatsapp' && meta.serverMeta && can('hubsetup', 'u') && h('div', { class: 'infobar row' }, h('span', { class: 'grow' }, 'A WhatsApp Business number (Cloud API) is set up on this server.'), h('button', { class: 'btn sm', onclick: connectMeta }, 'Connect WhatsApp')),
         fld('Provider', prov), fld(FROM[p.channel], from), fieldsBox,
         flowSel && fld('Inbound calls are answered by', flowSel),
         inline(active, 'Active'), help,
         p.lastError && h('div', { class: 'warnbar' }, 'Last error: ' + p.lastError),
-        can('hubsetup', 'u') && h('div', { class: 'row', style: 'margin-top:12px' }, h('button', { class: 'btn', onclick: save }, 'Save'), h('div', { class: 'grow' }), testTo, testTpl, h('button', { class: 'btn sec', onclick: test }, p.channel === 'voice' ? 'Test call' : p.channel === 'email' ? 'Send test email' : 'Send test')),
+        can('hubsetup', 'u') && h('div', { class: 'row', style: 'margin-top:12px' }, h('button', { class: 'btn', onclick: save }, 'Save'), h('button', { class: 'btn sec', onclick: checkConn, title: 'Checks the credentials with the provider without sending anything' }, 'Check connection'), h('div', { class: 'grow' }), testTo, testTpl, h('button', { class: 'btn sec', onclick: test }, p.channel === 'voice' ? 'Test call' : p.channel === 'email' ? 'Send test email' : 'Send test')),
         p.webhooks ? h('div', { class: 'hooks' }, h('label', {}, 'Webhook URLs for your provider'),
           Object.entries(p.webhooks).map(([k, u]) => copyRow(k === 'inbound' ? (p.channel === 'voice' ? 'Incoming call' : 'Incoming message') : 'Status / delivery report', u)),
           !p.publicUrlSet && p.provider !== 'simulated' && h('div', { class: 'warnbar' }, 'Set PUBLIC_URL in .env to your public https address so the provider can reach this server (needed for delivery reports and outbound calls).'))

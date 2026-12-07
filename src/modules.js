@@ -14,6 +14,14 @@ const MODULE_KEYS = Object.keys(MODULES);
 const modulesOf = (co) => co?.modules ?? MODULE_KEYS;
 const hasModule = (co, key) => modulesOf(co).includes(key);
 
+// What one user may use: the company's licence, narrowed by the modules their super admin assigned them.
+// user.modules unset = every licensed module (also ones licensed later). A super admin is never narrowed.
+const userModules = (co, user) => {
+  const licensed = modulesOf(co);
+  if (!user || user.role === 'super_admin' || !Array.isArray(user.modules)) return licensed;
+  return licensed.filter((k) => user.modules.includes(k));
+};
+
 // Why a company may not use the system right now, or null when it may.
 function accessProblem(co) {
   if (!co) return 'Company not found';
@@ -22,4 +30,4 @@ function accessProblem(co) {
   return null;
 }
 
-module.exports = { MODULES, MODULE_KEYS, modulesOf, hasModule, accessProblem };
+module.exports = { MODULES, MODULE_KEYS, modulesOf, hasModule, userModules, accessProblem };

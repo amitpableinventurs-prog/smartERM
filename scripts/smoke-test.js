@@ -10,6 +10,10 @@ process.env.GOOGLE_ADS_LOGIN_CUSTOMER_ID = '';
 process.env.META_APP_ID = 'test-meta-app';
 process.env.META_APP_SECRET = 'test-meta-secret';
 process.env.META_LOGIN_CONFIG_ID = '';
+process.env.META_WA_PHONE_NUMBER_ID = '';
+process.env.META_WA_BUSINESS_ACCOUNT_ID = '';
+process.env.META_WA_ACCESS_TOKEN = '';
+process.env.META_WA_VERIFY_TOKEN = '';
 // Messages stay simulated and the AI uses its built-in rules, so the run is deterministic and sends nothing real.
 // Live AI flows are covered by scripts/ai-live-test.js.
 process.env.TWILIO_ACCOUNT_SID = '';
@@ -18,6 +22,8 @@ process.env.SMTP_HOST = '';
 process.env.OPENAI_API_KEY = '';
 process.env.GEMINI_API_KEY = '';
 process.env.GROQ_API_KEY = '';
+// Acme's super admins below manage every client from their panel (Clients & Modules).
+process.env.PLATFORM_ADMINS = 'ann@acme.test, pat@acme.test';
 
 const assert = require('assert');
 const mongoose = require('mongoose');
@@ -1194,6 +1200,309 @@ async function waitFor(fn, ms = 8000) {
     }
   });
 
+  // ---- Complete WhatsApp and IVR flows through the real provider adapters; only the provider APIs are faked. ----
+  const fakeJson = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } });
+  const twilioSigned = (authToken) => {
+    const config = require('../src/config');
+    const sign = (path, params) => require('crypto').createHmac('sha1', authToken).update(config.publicUrl + path + Object.keys(params).sort().map((k) => k + params[k]).join('')).digest('base64');
+    return (path, params, signature = sign(path, params)) => fetch(base + path, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Twilio-Signature': signature }, body: new URLSearchParams(params) })
+      .then(async (r) => ({ status: r.status, text: await r.text() }));
+  };
+
+  await test('WhatsApp (Meta Cloud API): connect from .env, webhook handshake, signed messages in, AI and agent replies out, receipts, templates, token errors', async () => {
+    const config = require('../src/config');
+    const crypto = require('crypto');
+    const M = require('../src/models');
+    const realFetch = global.fetch, realMeta = { ...config.metaWhatsApp };
+    const graph = [];
+    let n = 0, tokenDead = false;
+    global.fetch = async (url, opt = {}) => {
+      const u = String(url);
+      if (!u.startsWith('https://graph.facebook.com/')) return realFetch(url, opt);
+      graph.push({ u, auth: opt.headers?.Authorization, json: opt.body ? JSON.parse(opt.body) : undefined });
+      if (tokenDead) return fakeJson({ error: { message: 'Error validating access token: Session has expired', type: 'OAuthException', code: 190 } }, 401);
+      if (u.includes('/debug_token?')) return fakeJson({ data: { is_valid: true, type: 'SYSTEM_USER', expires_at: 0, scopes: ['whatsapp_business_messaging', 'whatsapp_business_management'] } });
+      if (u.includes('/1098765432?fields=')) return fakeJson({ id: '1098765432', display_phone_number: '+91 98000 55555', verified_name: 'Acme Sales', quality_rating: 'GREEN' });
+      if (u.includes('/2233445566/message_templates')) return fakeJson({ data: [{ name: 'hello_world', language: 'en_US', status: 'APPROVED' }, { name: 'diwali_offer', language: 'en', status: 'PENDING' }] });
+      if (u.endsWith('/2233445566/subscribed_apps')) return fakeJson({ success: true });
+      if (u.endsWith('/1098765432/messages')) return fakeJson({ messaging_product: 'whatsapp', messages: [{ id: `wamid.OUT${++n}` }] });
+      return fakeJson({ error: { message: 'unexpected Graph call ' + u } }, 500);
+    };
+    const sends = () => graph.filter((g) => g.u.endsWith('/messages'));
+    try {
+      assert.equal((await call('GET', '/api/hub/providers/meta', null, admin)).body.serverMeta, false);
+      assert.equal((await call('GET', '/api/hub/providers/whatsapp/meta', null, admin)).status, 404);
+      Object.assign(config.metaWhatsApp, { phoneNumberId: '1098765432', businessAccountId: '2233445566', accessToken: 'EAAtest', verifyToken: '' });
+      config.publicUrl = 'https://crm.example.com';
+      assert.equal((await call('GET', '/api/hub/providers/meta', null, admin)).body.serverMeta, true);
+      const acct = (await call('GET', '/api/hub/providers/whatsapp/meta', null, admin)).body;
+      assert.deepEqual([acct.number, acct.name, acct.quality, acct.appSecretSet, acct.publicUrlOk], ['+919800055555', 'Acme Sales', 'GREEN', true, true]);
+      assert.deepEqual(acct.templates.map((t) => t.name), ['hello_world', 'diwali_offer']);
+
+      // Connect: saved as this company's WhatsApp provider, webhook token unchanged, app subscribed to the business account.
+      const con = await call('POST', '/api/hub/providers/whatsapp/meta', null, admin);
+      assert.equal(con.status, 200, JSON.stringify(con.body));
+      assert.deepEqual([con.body.provider, con.body.from, con.body.setup.subscribed], ['meta', '+919800055555', true]);
+      assert.equal(hookPath(con.body.setup.callbackUrl), waHook);
+      assert(!JSON.stringify(con.body.config).includes('EAAtest'), 'the token is masked');
+      const { verifyToken } = con.body.setup;
+      assert.match(verifyToken, /^[a-f\d]{32}$/);
+      assert.equal((await call('POST', '/api/hub/providers/whatsapp/meta', null, admin)).body.setup.verifyToken, verifyToken, 'connecting again keeps the token typed into Meta');
+
+      // Meta's webhook verification handshake.
+      const handshake = (tok) => fetch(`${base}${waHook}?hub.mode=subscribe&hub.verify_token=${tok}&hub.challenge=8341`);
+      const hs = await handshake(verifyToken);
+      assert.deepEqual([hs.status, await hs.text()], [200, '8341']);
+      assert.equal((await handshake('wrong')).status, 403);
+
+      // Webhook POSTs are signed with the app secret.
+      const metaPost = (payload, secret = 'test-meta-secret') => {
+        const raw = JSON.stringify(payload);
+        return fetch(base + waHook, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': 'sha256=' + crypto.createHmac('sha256', secret).update(raw).digest('hex') }, body: raw });
+      };
+      const envelope = (value) => ({ object: 'whatsapp_business_account', entry: [{ id: '2233445566', changes: [{ field: 'messages', value: { messaging_product: 'whatsapp', metadata: { phone_number_id: '1098765432' }, ...value } }] }] });
+      const textIn = (id, from, body, name) => envelope({ contacts: [{ profile: { name }, wa_id: from }], messages: [{ from, id, timestamp: '1764000000', type: 'text', text: { body } }] });
+      const receipt = (id, status, errors) => envelope({ statuses: [{ id, status, recipient_id: '919777700001', ...(errors && { errors }) }] });
+      const unsigned = await fetch(base + waHook, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(textIn('wamid.X', '919777700001', 'hi', 'X')) });
+      assert.equal(unsigned.status, 403);
+      assert.equal((await metaPost(textIn('wamid.X', '919777700001', 'hi', 'X'), 'not-the-secret')).status, 403);
+
+      // A new number asks the price: a lead is created and the AI answers through the Cloud API.
+      assert.equal((await metaPost(textIn('wamid.IN1', '919777700001', 'Hi, what is the price?', 'Meera Meta'))).status, 200);
+      const out1 = await waitFor(() => sends().find((x) => x.json.text?.body.includes('999')));
+      assert.equal(out1.auth, 'Bearer EAAtest');
+      assert.deepEqual([out1.json.messaging_product, out1.json.to, out1.json.type], ['whatsapp', '919777700001', 'text']);
+      const lead = await waitFor(() => M.Lead.findOne({ phone: '+919777700001' }));
+      assert.deepEqual([lead.name, lead.source], ['Meera Meta', 'whatsapp']);
+      // The new lead also starts the "Welcome" lead.created workflow from the automation test, which greets on WhatsApp.
+      await waitFor(() => sends().some((x) => x.json.text?.body === 'Hi Meera Meta!'));
+      // Meta retries a webhook it thinks failed: the message is handled once.
+      const before = sends().length;
+      await metaPost(textIn('wamid.IN1', '919777700001', 'Hi, what is the price?', 'Meera Meta'));
+      await sleep(300);
+      assert.equal(await M.Communication.countDocuments({ providerId: 'wamid.IN1' }), 1, 'inbound stored once');
+      assert.equal(sends().length, before, 'no second reply');
+
+      // Delivery and read receipts; a late "delivered" never moves a read message back.
+      const msg = await M.Communication.findOne({ channel: 'whatsapp', direction: 'outbound', to: '+919777700001', body: /999/ });
+      assert.match(msg.providerId, /^wamid\.OUT\d+$/);
+      const statusOf = async (id) => (await M.Communication.findById(id)).status;
+      await metaPost(receipt(msg.providerId, 'delivered'));
+      await waitFor(async () => (await statusOf(msg._id)) === 'delivered');
+      await metaPost(receipt(msg.providerId, 'read'));
+      await waitFor(async () => (await statusOf(msg._id)) === 'read');
+      await metaPost(receipt(msg.providerId, 'delivered'));
+      await sleep(300);
+      assert.equal(await statusOf(msg._id), 'read');
+
+      // An agent replies from the inbox; outside the 24-hour window Meta reports it failed.
+      const conv = await M.Conversation.findOne({ channel: 'whatsapp', phone: '+919777700001' });
+      const ar = await call('POST', `/api/hub/conversations/${conv._id}/reply`, { body: 'Hi Meera, sharing the brochure now.' }, admin);
+      assert.equal(ar.status, 201, JSON.stringify(ar.body));
+      assert.deepEqual([sends().at(-1).json.to, sends().at(-1).json.text.body], ['919777700001', 'Hi Meera, sharing the brochure now.']);
+      await metaPost(receipt(ar.body.providerId, 'failed', [{ code: 131047, title: 'Re-engagement message' }]));
+      await waitFor(async () => (await statusOf(ar.body._id)) === 'failed');
+      assert.match((await M.Communication.findById(ar.body._id)).summary, /Re-engagement/);
+
+      // An approved template reaches anyone (the provider test sends one).
+      const t = await call('POST', '/api/hub/providers/whatsapp/test', { to: '+91 97777 00002', template: 'hello_world' }, admin);
+      assert.equal(t.status, 200, JSON.stringify(t.body));
+      const tpl = sends().at(-1).json;
+      assert.deepEqual([tpl.to, tpl.type, tpl.template.name, tpl.template.language.code], ['919777700002', 'template', 'hello_world', 'en_US']);
+
+      // Check connection: ready; a localhost PUBLIC_URL is flagged because receipts and replies could not arrive.
+      let chk = (await call('GET', '/api/hub/providers/whatsapp/check', null, admin)).body;
+      assert.equal(chk.ok, true, JSON.stringify(chk));
+      assert.deepEqual([chk.details.number, chk.details.templates, chk.details.token.type], ['+919800055555', ['hello_world (en_US)'], 'SYSTEM_USER']);
+      config.publicUrl = 'http://localhost:5077';
+      chk = (await call('GET', '/api/hub/providers/whatsapp/check', null, admin)).body;
+      assert(chk.ok && chk.notes.some((x) => x.includes('PUBLIC_URL')), JSON.stringify(chk));
+      config.publicUrl = 'https://crm.example.com';
+
+      // The token dies (user logged out / expired): sends, the check and Connect explain what to do.
+      tokenDead = true;
+      const dead = await call('POST', '/api/hub/providers/whatsapp/test', { to: '+919777700002', body: 'hello' }, admin);
+      assert.equal(dead.status, 424);
+      assert(dead.body.error.includes('Meta access token is no longer valid'), dead.body.error);
+      assert((await call('GET', '/api/hub/providers', null, admin)).body.find((x) => x.channel === 'whatsapp').lastError.includes('System User token'));
+      chk = (await call('GET', '/api/hub/providers/whatsapp/check', null, admin)).body;
+      assert(!chk.ok && chk.problems[0].includes('Meta access token is no longer valid'), JSON.stringify(chk));
+      assert.equal((await call('GET', '/api/hub/providers/whatsapp/meta', null, admin)).status, 424);
+      tokenDead = false;
+
+      // One number, one company: Meta sends all of an app's webhooks to one Callback URL.
+      const rival = (await call('POST', '/api/auth/login', { email: 'rita@rival.test', password: 'password123' })).body.accessToken;
+      assert.equal((await call('POST', '/api/hub/providers/whatsapp/meta', null, rival)).status, 409);
+    } finally {
+      global.fetch = realFetch;
+      Object.assign(config.metaWhatsApp, realMeta);
+      config.publicUrl = '';
+      await call('PUT', '/api/hub/providers/whatsapp', { provider: 'simulated' }, admin);
+    }
+  });
+
+  await test('WhatsApp (Twilio): signed messages in, AI and agent replies out through Twilio, delivery callbacks', async () => {
+    const config = require('../src/config');
+    const M = require('../src/models');
+    const realFetch = global.fetch;
+    const sent = [];
+    global.fetch = async (url, opt = {}) => {
+      const u = String(url);
+      if (!u.startsWith('https://api.twilio.com/')) return realFetch(url, opt);
+      const x = { u, auth: opt.headers?.Authorization, form: new URLSearchParams(opt.body || ''), sid: `SMout${sent.length + 1}` };
+      sent.push(x);
+      if (u.endsWith('/Accounts/ACwa/Messages.json')) return fakeJson({ sid: x.sid, status: 'queued' }, 201);
+      return fakeJson({ message: 'unexpected Twilio call ' + u }, 500);
+    };
+    const post = twilioSigned('wa-secret');
+    try {
+      config.publicUrl = 'https://crm.example.com';
+      const creds = { accountSid: 'ACwa', authToken: 'wa-secret' };
+      const bad = await call('PUT', '/api/hub/providers/whatsapp', { provider: 'twilio', from: 'my number', config: creds }, admin);
+      assert.equal(bad.status, 400);
+      assert.match(bad.body.error, /international format/);
+      const saved = await call('PUT', '/api/hub/providers/whatsapp', { provider: 'twilio', from: 'whatsapp:+1 415 523 8886', config: creds }, admin);
+      assert.equal(saved.status, 200, JSON.stringify(saved.body));
+      assert.equal(saved.body.from, 'whatsapp:+14155238886');
+      const hook = hookPath(saved.body.webhooks.inbound), statusHook = hookPath(saved.body.webhooks.status);
+      assert.equal(hook, waHook);
+
+      const inbound = { From: 'whatsapp:+919777700003', Body: 'What is the price?', ProfileName: 'Tara Twilio', MessageSid: 'SMin1', NumMedia: '0' };
+      assert.equal((await post(hook, inbound, 'forged')).status, 403);
+      const r = await post(hook, inbound);
+      assert.equal(r.status, 200);
+      assert(r.text.includes('<Response></Response>'), r.text); // acknowledged at once; the reply goes out through the API
+      const out = await waitFor(() => sent.find((x) => x.form.get('Body')?.includes('999'))); // the lead.created workflow may greet first
+      assert.equal(out.auth, 'Basic ' + Buffer.from('ACwa:wa-secret').toString('base64'));
+      assert.deepEqual([out.form.get('To'), out.form.get('From'), out.form.get('StatusCallback')], ['whatsapp:+919777700003', 'whatsapp:+14155238886', saved.body.webhooks.status]);
+      assert(out.form.get('Body').includes('999'), out.form.get('Body'));
+      assert.equal((await waitFor(() => M.Lead.findOne({ phone: '+919777700003' }))).name, 'Tara Twilio');
+
+      // Status callbacks are signed too.
+      const msg = await waitFor(() => M.Communication.findOne({ providerId: out.sid }));
+      assert.equal((await post(statusHook, { MessageSid: out.sid, MessageStatus: 'delivered' }, 'forged')).status, 403);
+      assert.equal((await post(statusHook, { MessageSid: out.sid, MessageStatus: 'delivered' })).status, 200);
+      assert.equal((await M.Communication.findById(msg._id)).status, 'delivered');
+      await post(statusHook, { MessageSid: out.sid, MessageStatus: 'read' });
+      assert.equal((await M.Communication.findById(msg._id)).status, 'read');
+
+      // Agent reply; Twilio reports it undelivered with an error code.
+      const conv = await M.Conversation.findOne({ channel: 'whatsapp', phone: '+919777700003' });
+      const ar = await call('POST', `/api/hub/conversations/${conv._id}/reply`, { body: 'Sending the details now' }, admin);
+      assert.equal(ar.status, 201, JSON.stringify(ar.body));
+      assert.equal(sent.at(-1).form.get('Body'), 'Sending the details now');
+      await post(statusHook, { MessageSid: ar.body.providerId, MessageStatus: 'undelivered', ErrorCode: '63016' });
+      const failed = await M.Communication.findById(ar.body._id);
+      assert.deepEqual([failed.status, failed.summary], ['failed', '63016']);
+    } finally {
+      global.fetch = realFetch;
+      config.publicUrl = '';
+      await call('PUT', '/api/hub/providers/whatsapp', { provider: 'simulated' }, admin);
+    }
+  });
+
+  await test('IVR (Twilio): inbound menu, transfer, voicemail and AI speech, outbound calls, no-answer, DND, connection check', async () => {
+    const config = require('../src/config');
+    const realFetch = global.fetch;
+    const sent = [];
+    let account = 'good';
+    global.fetch = async (url, opt = {}) => {
+      const u = String(url);
+      if (!u.startsWith('https://api.twilio.com/')) return realFetch(url, opt);
+      sent.push({ u, form: new URLSearchParams(opt.body || '') });
+      const good = account === 'good';
+      if (u.endsWith('/Accounts/ACivr.json')) return fakeJson({ friendly_name: 'IVR account', type: good ? 'Full' : 'Trial', status: 'active' });
+      if (u.includes('/IncomingPhoneNumbers.json')) return fakeJson({ incoming_phone_numbers: good ? [{ sid: 'PN9', phone_number: '+15005550006', capabilities: { voice: true, sms: true }, voice_url: '' }] : [] });
+      if (u.includes('/OutgoingCallerIds.json')) return fakeJson({ outgoing_caller_ids: [] });
+      if (u.endsWith('/Balance.json')) return fakeJson({ balance: good ? '20.00' : '0.0', currency: 'USD' });
+      if (u.endsWith('/Calls.json')) {
+        return good ? fakeJson({ sid: `CAout${sent.length}`, status: 'queued' }, 201)
+          : fakeJson({ code: 20003, message: 'Your Trial account has expired. Please upgrade your account to gain access.' }, 401);
+      }
+      return fakeJson({ message: 'unexpected Twilio call ' + u }, 500);
+    };
+    const post = twilioSigned('ivr-secret');
+    const callId = (twiml) => /call=([a-f\d]{24})/.exec(twiml)?.[1];
+    try {
+      config.publicUrl = 'https://crm.example.com';
+      const saved = await call('PUT', '/api/hub/providers/voice', { provider: 'twilio', from: '+15005550006', config: { accountSid: 'ACivr', authToken: 'ivr-secret' }, inboundFlow: hubFlow._id }, admin);
+      assert.equal(saved.status, 200, JSON.stringify(saved.body));
+      const voice = hookPath(saved.body.webhooks.inbound);
+      const step = (id, node, extra = '') => `${voice}/step?call=${id}&node=${node}${extra}`;
+
+      // Inbound: welcome + menu; 2 = support transfer; nobody answers -> voicemail -> thanks.
+      let r = await post(voice, { From: '+919666600001', To: '+15005550006', CallSid: 'CAin7', CallStatus: 'ringing' }, 'forged');
+      assert.equal(r.status, 403);
+      r = await post(voice, { From: '+919666600001', To: '+15005550006', CallSid: 'CAin7', CallStatus: 'ringing' });
+      assert(r.text.includes('Welcome!') && r.text.includes('<Gather input="dtmf"'), r.text);
+      const c1 = callId(r.text);
+      r = await post(step(c1, 'menu'), { Digits: '2', CallSid: 'CAin7' });
+      assert(r.text.includes('Connecting you to our support team') && r.text.includes('<Dial action=') && r.text.includes('+910000000000</Dial>'), r.text);
+      r = await post(step(c1, 'support', '&dial=1'), { DialCallStatus: 'no-answer', CallSid: 'CAin7' });
+      assert(r.text.includes('leave a message') && r.text.includes('<Record action='), r.text);
+      r = await post(step(c1, 'voicemail'), { RecordingUrl: 'https://api.twilio.com/recordings/RE1', RecordingDuration: '9', CallSid: 'CAin7' });
+      assert(r.text.includes('Thank you for calling') && r.text.includes('<Hangup/>'), r.text);
+      assert.equal((await post(`${voice}/status`, { CallSid: 'CAin7', CallStatus: 'completed', CallDuration: '58' })).status, 200);
+      const done = (await call('GET', `/api/hub/ivr/calls/${c1}`, null, admin)).body;
+      assert.deepEqual([done.direction, done.status, done.durationSec, done.recordingUrl], ['inbound', 'completed', 58, 'https://api.twilio.com/recordings/RE1']);
+      assert(done.transcript.some((x) => x.text === 'transfer to +910000000000: no-answer'), JSON.stringify(done.transcript));
+      assert.equal(done.contact.kind, 'Lead');
+      assert((await call('GET', `/api/leads/${done.contact.id}/timeline`, null, admin)).body.some((x) => x.type === 'call.inbound'));
+
+      // Inbound: 1 = sales AI; the caller speaks, the AI answers from the knowledge base, a call-back ends the call.
+      r = await post(voice, { From: '+919666600002', CallSid: 'CAin8' });
+      const c2 = callId(r.text);
+      r = await post(step(c2, 'menu'), { Digits: '1', CallSid: 'CAin8' });
+      assert(r.text.includes('<Gather input="speech"'), r.text);
+      r = await post(step(c2, 'sales_ai'), { SpeechResult: 'What is the price of your plans?', Confidence: '0.92', CallSid: 'CAin8' });
+      assert(r.text.includes('999') && r.text.includes('<Gather input="speech"'), r.text);
+      r = await post(step(c2, 'sales_ai'), { SpeechResult: 'Please call me back tomorrow evening', CallSid: 'CAin8' });
+      assert(r.text.includes('<Hangup/>'), r.text);
+      const ai = (await call('GET', `/api/hub/ivr/calls/${c2}`, null, admin)).body;
+      assert.deepEqual([ai.intent, ai.status], ['callback', 'completed']);
+      assert(ai.summary && ai.transcript.some((x) => x.role === 'caller' && x.text.includes('price')));
+
+      // Outbound: Twilio gets the IVR URL and status callback; the person answers and presses 9 (stop calling).
+      const ob = await call('POST', '/api/hub/ivr/call', { flowId: hubFlow._id, phone: '+91 96666 00003' }, admin);
+      assert.equal(ob.status, 201, JSON.stringify(ob.body));
+      const placed = sent.filter((x) => x.u.endsWith('/Calls.json')).at(-1).form;
+      assert.deepEqual([placed.get('To'), placed.get('From'), placed.get('Url'), placed.get('StatusCallback')],
+        ['+919666600003', '+15005550006', `${config.publicUrl}${voice}?call=${ob.body._id}`, `${config.publicUrl}${voice}/status?call=${ob.body._id}`]);
+      r = await post(`${voice}?call=${ob.body._id}`, { CallSid: ob.body.providerId, CallStatus: 'in-progress' });
+      assert(r.text.includes('Welcome!'), r.text);
+      r = await post(step(ob.body._id, 'menu'), { Digits: '9', CallSid: ob.body.providerId });
+      assert(r.text.includes('You will not receive further calls'), r.text);
+      await post(`${voice}/status?call=${ob.body._id}`, { CallSid: ob.body.providerId, CallStatus: 'completed', CallDuration: '21' });
+      const c3 = (await call('GET', `/api/hub/ivr/calls/${ob.body._id}`, null, admin)).body;
+      assert.deepEqual([c3.direction, c3.status, c3.intent, c3.durationSec], ['outbound', 'completed', 'opt_out', 21]);
+      assert.equal((await call('POST', '/api/hub/ivr/call', { flowId: hubFlow._id, phone: '+919666600003' }, admin)).status, 409); // now on the DND list
+
+      // Outbound, nobody answers.
+      const na = (await call('POST', '/api/hub/ivr/call', { flowId: hubFlow._id, phone: '+919666600004' }, admin)).body;
+      await post(`${voice}/status?call=${na._id}`, { CallSid: na.providerId, CallStatus: 'no-answer' });
+      assert.equal((await call('GET', `/api/hub/ivr/calls/${na._id}`, null, admin)).body.status, 'no_answer');
+
+      // Check connection: ready, but the number does not answer incoming calls for this CRM yet.
+      let chk = (await call('GET', '/api/hub/providers/voice/check', null, admin)).body;
+      assert.equal(chk.ok, true, JSON.stringify(chk));
+      assert(chk.notes.some((x) => x.includes('not answered by this CRM')), JSON.stringify(chk.notes));
+      // The live setup this was written for: an expired trial with no credit, no voice number, PUBLIC_URL on localhost.
+      account = 'expired';
+      config.publicUrl = 'http://localhost:5077';
+      chk = (await call('GET', '/api/hub/providers/voice/check', null, admin)).body;
+      assert.equal(chk.ok, false);
+      for (const re of [/PUBLIC_URL/, /balance is 0\.0 USD/, /not a voice number or verified caller ID/]) assert(chk.problems.some((x) => re.test(x)), `${re} in ${JSON.stringify(chk.problems)}`);
+      config.publicUrl = 'https://crm.example.com';
+      const exp = await call('POST', '/api/hub/ivr/call', { flowId: hubFlow._id, phone: '+919666600005' }, admin);
+      assert.equal(exp.status, 424);
+      assert(exp.body.error.includes('Twilio trial account has expired'), exp.body.error);
+    } finally {
+      global.fetch = realFetch;
+      config.publicUrl = '';
+      await call('PUT', '/api/hub/providers/voice', { provider: 'simulated' }, admin);
+    }
+  });
+
   await test('hub: panels & permissions for comm_manager, telecaller and sales', async () => {
     const tok = {};
     for (const [role, name] of [['comm_manager', 'Cora Comms'], ['telecaller', 'Tara Caller']]) {
@@ -1501,6 +1810,85 @@ async function waitFor(fn, ms = 8000) {
     const list = (await call('GET', '/api/owner/companies', null, own)).body;
     assert.equal(list.find((x) => x.id === c.body.id).users, 2);
     assert.equal((await call('GET', '/api/owner/overview', null, own)).body.companies, list.length);
+  });
+
+  await test('per-user modules: super admin assigns from the licence, API and workspace follow', async () => {
+    const own = (await call('POST', '/api/owner/login', { email: 'boss@platform.test', password: 'ownerpass1' })).body.token;
+    const c = (await call('POST', '/api/owner/companies', { companyName: 'Module Co', name: 'Mona', email: 'mona@mod.test', password: 'password123', modules: ['crm', 'hr', 'reports'] }, own)).body;
+    const login = (email) => call('POST', '/api/auth/login', { email, password: 'password123' });
+    const mona = (await login('mona@mod.test')).body.accessToken;
+
+    // A new user limited to CRM: the workspace lists only CRM, and the rest of the plan is refused.
+    const u = await call('POST', '/api/users', { name: 'Sam Sales', email: 'sam@mod.test', password: 'password123', role: 'sales', modules: ['crm'] }, mona);
+    assert.equal(u.status, 201, JSON.stringify(u.body));
+    assert.deepEqual(u.body.modules, ['crm']);
+    const sl = (await login('sam@mod.test')).body;
+    assert.deepEqual(sl.workspace.modules, ['crm']);
+    assert.deepEqual(sl.workspace.licensed.map((m) => m.key), ['crm', 'hr', 'reports']);
+    const sam = sl.accessToken;
+    assert.equal((await call('GET', '/api/leads', null, sam)).status, 200);
+    const denied = await call('GET', '/api/reports/funnel', null, sam);
+    assert.equal(denied.status, 403);
+    assert.equal(denied.body.details.code, 'module_not_assigned');
+    assert.match(denied.body.error, /Reports.*super admin/);
+    assert.equal((await call('GET', '/api/reports/dashboard', null, sam)).status, 200); // part of every plan
+
+    // Only modules in the plan, only by a super admin, never narrowing a super admin.
+    const bad = await call('PATCH', `/api/users/${u.body.id}`, { modules: ['crm', 'ads'] }, mona);
+    assert.equal(bad.status, 400);
+    assert.match(bad.body.error, /Ads Manager/);
+    const ad = (await call('POST', '/api/users', { name: 'Ari Admin', email: 'ari@mod.test', password: 'password123', role: 'admin', modules: ['hr'] }, mona)).body;
+    const ari = (await login('ari@mod.test')).body.accessToken;
+    assert.equal((await call('PATCH', `/api/users/${u.body.id}`, { modules: null }, ari)).status, 403);
+    assert.equal((await call('GET', '/api/leads', null, ari)).status, 403); // admin limited to HR
+    assert.equal((await call('GET', '/api/hr/employees', null, ari)).status, 200);
+    assert.equal((await call('GET', '/api/users', null, ari)).status, 200); // user management is not a module
+    const monaId = (await call('GET', '/api/auth/me', null, mona)).body.id;
+    assert.equal((await call('PATCH', `/api/users/${monaId}`, { modules: ['hr'] }, mona)).status, 400);
+
+    // Changes apply on the next request: all modules (null), then none.
+    assert.equal((await call('PATCH', `/api/users/${u.body.id}`, { modules: null }, mona)).status, 200);
+    assert.equal((await call('GET', '/api/reports/funnel', null, sam)).status, 200);
+    assert.deepEqual((await call('GET', '/api/auth/me', null, sam)).body.workspace.modules, ['crm', 'hr', 'reports']);
+    assert.equal((await call('GET', '/api/users', null, mona)).body.find((x) => x.email === 'sam@mod.test').modules, null);
+    assert.deepEqual((await call('PATCH', `/api/users/${u.body.id}`, { modules: [] }, mona)).body.modules, []);
+    assert.equal((await call('GET', '/api/leads', null, sam)).status, 403);
+
+    // The owner's licence still wins: a module taken off the plan is gone even for users given it.
+    assert.equal((await call('PATCH', `/api/users/${ad.id}`, { modules: ['hr', 'crm'] }, mona)).status, 200);
+    assert.equal((await call('GET', '/api/leads', null, ari)).status, 200);
+    assert.equal((await call('PATCH', `/api/owner/companies/${c.id}`, { modules: ['hr', 'reports'] }, own)).status, 200);
+    const gone = await call('GET', '/api/leads', null, ari);
+    assert.equal(gone.status, 403);
+    assert.equal(gone.body.details.code, 'module_disabled');
+    assert.deepEqual((await call('GET', '/api/auth/me', null, ari)).body.workspace.modules, ['hr']);
+  });
+
+  await test('platform admins manage clients and their modules from inside the panel', async () => {
+    assert.equal((await call('GET', '/api/auth/me', null, admin)).body.platformAdmin, true);
+    assert.equal((await call('GET', '/api/auth/me', null, salesTok)).body.platformAdmin, false);
+    // Not listed, or not a super admin: no client console.
+    assert.equal((await call('POST', '/api/auth/owner-token', null, salesTok)).status, 403);
+    const mona = (await call('POST', '/api/auth/login', { email: 'mona@mod.test', password: 'password123' })).body.accessToken;
+    assert.equal((await call('POST', '/api/auth/owner-token', null, mona)).status, 403);
+
+    const own = (await call('POST', '/api/auth/owner-token', null, admin)).body.token;
+    assert.deepEqual((await call('GET', '/api/owner/me', null, own)).body, { name: 'Ann Admin', email: 'ann@acme.test', viaPanel: true });
+    assert.equal((await call('GET', '/api/leads', null, own)).status, 401); // an owner token is not a company token
+    assert.equal((await call('POST', '/api/owner/change-password', { currentPassword: 'password123', newPassword: 'password456' }, own)).status, 400);
+    const c = await call('POST', '/api/owner/companies', { companyName: 'Panel Client', name: 'Pia Panel', email: 'pia@panel.test', password: 'password123', modules: ['crm', 'reports'] }, own);
+    assert.equal(c.status, 201, JSON.stringify(c.body));
+    assert.deepEqual((await call('POST', '/api/auth/login', { email: 'pia@panel.test', password: 'password123' })).body.workspace.modules, ['crm', 'reports']);
+    assert.deepEqual((await call('PATCH', `/api/owner/companies/${c.body.id}`, { modules: ['crm'] }, own)).body.modules, ['crm']);
+
+    // Demoting a platform admin ends their client access straight away, even with a token already issued.
+    const pat = await call('POST', '/api/users', { name: 'Pat Platform', email: 'pat@acme.test', password: 'password123', role: 'super_admin' }, admin);
+    assert.equal(pat.status, 201);
+    const patTok = (await call('POST', '/api/auth/login', { email: 'pat@acme.test', password: 'password123' })).body.accessToken;
+    const patOwn = (await call('POST', '/api/auth/owner-token', null, patTok)).body.token;
+    assert.equal((await call('GET', '/api/owner/companies', null, patOwn)).status, 200);
+    assert.equal((await call('PATCH', `/api/users/${pat.body.id}`, { role: 'manager' }, admin)).status, 200);
+    assert.equal((await call('GET', '/api/owner/companies', null, patOwn)).status, 401);
   });
 
   await test('desktop activation: key, device limit, check-in, revoke, key rotation', async () => {

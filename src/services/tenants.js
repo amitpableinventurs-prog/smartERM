@@ -5,7 +5,7 @@ const bcrypt = require('bcryptjs');
 const config = require('../config');
 const { Company, User, Pipeline } = require('../models');
 const { HttpError, assertValid } = require('../utils/helpers');
-const { MODULE_KEYS } = require('../modules');
+const { MODULES, MODULE_KEYS, modulesOf, userModules } = require('../modules');
 
 const TTL = 15e3;
 const byId = new Map(); // companyId -> { co, at }
@@ -49,8 +49,13 @@ async function backfill() {
   await Company.updateMany({ modules: { $exists: false } }, { $set: { modules: MODULE_KEYS } });
 }
 
-// What the panels need to know about the signed-in user's company.
-const workspace = (co) => ({ id: co._id, name: co.name, modules: co.modules, branding: co.branding || {}, validUntil: co.validUntil, countryCode: config.defaultCountryCode });
+// What the panels need to know about the signed-in user's company. With a user, modules are the ones that
+// user may use; licensed is every module the company has (the super admin assigns from these).
+const workspace = (co, user) => ({
+  id: co._id, name: co.name, modules: user ? userModules(co, user) : modulesOf(co),
+  licensed: modulesOf(co).map((key) => ({ key, label: MODULES[key].label })),
+  branding: co.branding || {}, validUntil: co.validUntil, countryCode: config.defaultCountryCode,
+});
 
 // ---- custom domains ----
 const HOST_RE = /^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;

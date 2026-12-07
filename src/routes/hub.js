@@ -1,4 +1,5 @@
 // Communication Hub API: providers, AI bot & intent mapping, bulk broadcasts, inbox, IVR flows/calls, DND.
+const crypto = require('crypto');
 const express = require('express');
 const { z } = require('zod');
 const M = require('../models');
@@ -100,7 +101,20 @@ function providerView(req, channel, p) {
   };
 }
 
-router.get('/providers/meta', authorize('hubsetup', 'r'), (_req, res) => res.json({ fields: providers.FIELDS, allowed: providers.ALLOWED, serverTwilio: !!providers.serverTwilio() }));
+router.get('/providers/meta', authorize('hubsetup', 'r'), (_req, res) => res.json({
+  fields: providers.FIELDS, allowed: providers.ALLOWED, serverTwilio: !!providers.serverTwilio(), serverMeta: !!providers.serverMetaWhatsApp(),
+}));
+
+// Sender rules per provider: Twilio wants international format (+14155238886); SMS may use a sender ID instead.
+function senderProblem(channel, provider, from) {
+  if (provider !== 'twilio' || !from) return null;
+  const f = providers.e164(from);
+  if (/^\+[1-9]\d{6,14}$/.test(f)) return null;
+  if (channel === 'sms' && /^(?=.*[A-Za-z])[A-Za-z0-9 ]{1,11}$/.test(from.trim())) return null;
+  return channel === 'sms'
+    ? 'Sender must be a number in international format like +14155550100, or a sender ID of up to 11 letters and digits'
+    : 'Sender must be a number in international format like +14155550100';
+}
 
 router.get('/providers', authorize('hubsetup', 'r'), async (req, res) => {
   const list = await M.ChannelProvider.find({ company: req.companyId }).select('+credentials');
@@ -121,6 +135,9 @@ router.put('/providers/:channel', authorize('hubsetup', 'u'), validate(z.object(
   let cfg;
   try { cfg = providers.mergeConfig(b.provider, old, b.config); } catch (e) { throw new HttpError(e.status || 400, e.message); }
   if (b.provider !== 'simulated' && b.provider !== 'meta' && !b.from) throw new HttpError(400, 'Sender number / ID is required');
+  const bad = senderProblem(channel, b.provider, b.from);
+  if (bad) throw new HttpError(400, bad, { fields: [{ path: 'from', message: bad }] });
+  if (b.provider === 'twilio' && b.from && /^\+?[\d\s().-]+$/.test(b.from.replace(/^whatsapp:/i, ''))) b.from = (channel === 'whatsapp' && /^whatsapp:/i.test(b.from) ? 'whatsapp:' : '') + providers.e164(b.from);
   if (b.provider === 'smtp' && !z.string().email().safeParse(b.from).success) throw new HttpError(400, 'Enter a valid sender email address');
   p ||= new M.ChannelProvider({ company: req.companyId, channel });
   p.set({ provider: b.provider, from: b.from, active: b.active ?? true, credentials: providers.seal(cfg), lastError: undefined });
@@ -152,6 +169,50 @@ router.post('/providers/:channel/test', authorize('hubsetup', 'u'), validate(z.o
     if (prov.doc) await M.ChannelProvider.updateOne({ _id: prov.doc._id }, { lastError: e.message.slice(0, 300) });
     throw new HttpError(424, `Test failed: ${e.message}`);
   }
+});
+
+// Read-only check of a channel's provider: credentials, sender, balance, token permissions, webhook reachability.
+router.get('/providers/:channel/check', authorize('hubsetup', 'u'), async (req, res) => {
+  const { channel } = req.params;
+  if (!PROVIDER_CHANNELS.includes(channel)) throw new HttpError(404, 'Unknown channel');
+  const prov = await providers.resolve(req.companyId, channel);
+  res.json(await providers.check(prov, channel, { webhookToken: prov.doc?.webhookToken }));
+});
+
+// ----- WhatsApp: one-click connect of the WhatsApp Cloud API number in .env -----
+async function serverMetaAccount() {
+  const cfg = providers.serverMetaWhatsApp();
+  if (!cfg) throw new HttpError(404, 'META_WA_PHONE_NUMBER_ID and META_WA_ACCESS_TOKEN are not set in .env');
+  try { return { cfg, account: await providers.metaWhatsAppAccount(cfg) }; } catch (e) { throw new HttpError(424, `Meta: ${e.message}`); }
+}
+
+router.get('/providers/whatsapp/meta', authorize('hubsetup', 'u'), async (_req, res) => {
+  const { cfg, account } = await serverMetaAccount();
+  res.json({ ...account, appSecretSet: !!cfg.appSecret, businessAccountSet: !!cfg.businessAccountId, publicUrl: config.publicUrl, publicUrlOk: providers.isPublicUrl(config.publicUrl) });
+});
+
+// Saves the .env number as this company's WhatsApp provider, keeps (or makes) the webhook verify token, and subscribes
+// the Meta app to the business account. Meta sends all of an app's webhooks to one Callback URL, so one company per number.
+router.post('/providers/whatsapp/meta', authorize('hubsetup', 'u'), async (req, res) => {
+  const { cfg, account } = await serverMetaAccount();
+  const others = await M.ChannelProvider.find({ channel: 'whatsapp', provider: 'meta', active: true, company: { $ne: req.companyId } }).select('+credentials');
+  if (others.some((o) => String(providers.unseal(o.credentials).phoneNumberId) === cfg.phoneNumberId)) {
+    throw new HttpError(409, `${account.number || 'This WhatsApp number'} is already connected to another company.`);
+  }
+  const p = (await M.ChannelProvider.findOne({ company: req.companyId, channel: 'whatsapp' }).select('+credentials')) || new M.ChannelProvider({ company: req.companyId, channel: 'whatsapp' });
+  const old = p.provider === 'meta' ? providers.unseal(p.credentials) : {};
+  const verifyToken = cfg.verifyToken || old.verifyToken || crypto.randomBytes(16).toString('hex');
+  const creds = { phoneNumberId: cfg.phoneNumberId, accessToken: cfg.accessToken, verifyToken };
+  if (cfg.businessAccountId) creds.businessAccountId = cfg.businessAccountId;
+  if (cfg.appSecret) creds.appSecret = cfg.appSecret;
+  p.set({ provider: 'meta', from: account.number, active: true, credentials: providers.seal(creds), lastError: undefined });
+  await p.save();
+  let subscribed = false, subscribeError;
+  if (cfg.businessAccountId) {
+    try { await providers.metaSubscribeApp(cfg); subscribed = true; } catch (e) { subscribeError = e.message.slice(0, 300); }
+  }
+  const view = providerView(req, 'whatsapp', p);
+  res.json({ ...view, setup: { callbackUrl: view.webhooks.inbound, verifyToken, subscribed, subscribeError, publicUrlOk: providers.isPublicUrl(config.publicUrl) } });
 });
 
 // ----- Voice: one-click connect of the Twilio account in .env -----

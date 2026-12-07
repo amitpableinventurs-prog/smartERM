@@ -10,6 +10,7 @@ const { validate, audit } = require('../middleware/common');
 const { HttpError, pick, assertValid } = require('../utils/helpers');
 const Rules = require('../../public/rules');
 const tenants = require('../services/tenants');
+const { MODULES, MODULE_KEYS, modulesOf } = require('../modules');
 const webhookSvc = require('../services/webhooks');
 const automation = require('../services/automation');
 
@@ -33,27 +34,47 @@ function assertCanGrant(actor, role) {
   if (role === 'admin' && actor.role !== 'super_admin') throw new HttpError(403, 'Only a super admin can grant admin');
 }
 
+// Module access per user: only a super admin assigns it, and only from the company licence.
+// null = every licensed module (also modules licensed later). Returns the value to store.
+const modulesRule = z.array(z.enum(MODULE_KEYS)).max(MODULE_KEYS.length).nullable().optional();
+function moduleGrant(req, role) {
+  const want = req.body.modules;
+  if (want === undefined) return undefined;
+  if (req.user.role !== 'super_admin') throw new HttpError(403, 'Only a super admin can assign modules');
+  if (role === 'super_admin') {
+    if (want !== null) throw fieldError('modules', 'A super admin always has every licensed module');
+    return null;
+  }
+  if (want === null) return null;
+  const licensed = modulesOf(req.company);
+  const missing = want.filter((k) => !licensed.includes(k));
+  if (missing.length) throw fieldError('modules', `Your plan does not include ${missing.map((k) => MODULES[k].label).join(', ')}`);
+  return [...new Set(want)];
+}
+const userOut = (u) => ({ id: u._id, name: u.name, email: u.email, role: u.role, branch: u.branch, active: u.active, modules: u.modules ?? null });
+
 users.get('/', authorize('users', 'r'), async (req, res) => {
   const f = { company: req.companyId };
   if (req.query.role) f.role = req.query.role;
-  res.json(await M.User.find(f).select('name email role branch active createdAt').sort('name'));
+  res.json((await M.User.find(f).select('name email role branch active modules createdAt').sort('name').lean()).map((u) => ({ ...u, modules: u.modules ?? null })));
 });
 
 users.post('/', authorize('users', 'c'), validate(z.object({
   name: z.string().min(2), email: z.string().email(), password: z.string().min(8).max(128),
-  role: z.enum(M.ROLES).default('sales'), branch: z.string().optional(),
+  role: z.enum(M.ROLES).default('sales'), branch: z.string().optional(), modules: modulesRule,
 })), async (req, res) => {
   assertValid(req.body, 'user');
   assertCanGrant(req.user, req.body.role);
+  const modules = moduleGrant(req, req.body.role);
   if (await M.User.exists({ email: req.body.email.toLowerCase() })) throw new HttpError(409, 'Email already registered');
   await assertSeatFree(req);
-  const u = await M.User.create({ ...req.body, password: await bcrypt.hash(req.body.password, 10), company: req.companyId });
-  res.status(201).json({ id: u._id, name: u.name, email: u.email, role: u.role, branch: u.branch });
+  const u = await M.User.create({ ...req.body, modules: modules || undefined, password: await bcrypt.hash(req.body.password, 10), company: req.companyId });
+  res.status(201).json(userOut(u));
 });
 
 users.patch('/:id', authorize('users', 'u'), validate(z.object({
   name: z.string().min(2).optional(), role: z.enum(M.ROLES).optional(), branch: z.string().optional(),
-  active: z.boolean().optional(), password: z.string().min(8).max(128).optional(), fcmToken: z.string().optional(),
+  active: z.boolean().optional(), password: z.string().min(8).max(128).optional(), fcmToken: z.string().optional(), modules: modulesRule,
 }).strict()), async (req, res) => {
   const u = await M.User.findOne({ _id: req.params.id, company: req.companyId });
   if (!u) throw new HttpError(404, 'User not found');
@@ -62,12 +83,15 @@ users.patch('/:id', authorize('users', 'u'), validate(z.object({
   if (req.body.role) assertCanGrant(req.user, req.body.role);
   if (String(u._id) === String(req.user._id) && (req.body.role || req.body.active === false)) throw new HttpError(400, 'You cannot change your own role or deactivate yourself');
   if (req.body.active === true && !u.active) await assertSeatFree(req);
-  const { password, ...rest } = req.body;
+  const modules = moduleGrant(req, req.body.role || u.role);
+  const { password, modules: _m, ...rest } = req.body;
   u.set(rest);
+  if (modules !== undefined) u.modules = modules || undefined;
+  if (u.role === 'super_admin') u.modules = undefined; // a super admin always has everything licensed
   if (password) { u.password = await bcrypt.hash(password, 10); u.refreshTokens = []; }
   if (req.body.active === false) u.refreshTokens = [];
   await u.save();
-  res.json({ id: u._id, name: u.name, email: u.email, role: u.role, active: u.active, branch: u.branch });
+  res.json(userOut(u));
 });
 
 // ---- Company ----
